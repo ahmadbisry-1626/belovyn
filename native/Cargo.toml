@@ -1,0 +1,49 @@
+[package]
+name = "belovyn"
+version = "0.2.0"
+edition = "2024"
+
+[dependencies]
+sysinfo = "0.35"
+winreg = "0.55"
+windows-numerics = "0.2"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_DirectWrite",
+    "Win32_System_SystemInformation",
+    "Foundation",
+    "Graphics_Imaging",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Data_Json",
+    "Web_Http",
+    "Web_Http_Headers",
+    "ApplicationModel",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Graphics_Dwm",
+    "Globalization",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
