@@ -13,10 +13,9 @@ use windows::{
 };
 use windows_numerics::Vector2;
 
-// Logical pixels, same as the old CSS
 const NOTCH: (f32, f32) = (155.0, 45.0);
-const PANEL: (f32, f32) = (580.0, 240.0);
-const MAX: (f32, f32) = (640.0, 280.0);
+const PANEL: (f32, f32) = (580.0, 260.0);
+const MAX: (f32, f32) = (640.0, 300.0);
 const RADIUS: f32 = 24.0;
 
 pub fn width(open: f32) -> f32 {
@@ -56,7 +55,6 @@ impl Canvas {
         self.scale
     }
 
-    // One bitmap, rebuilt only when the display scale changes
     fn resize(&mut self, scale: f32) -> Result<()> {
         if scale == self.scale {
             return Ok(());
@@ -65,7 +63,7 @@ impl Canvas {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: (MAX.0 * scale).ceil() as i32,
-                biHeight: -((MAX.1 * scale).ceil() as i32), // top-down
+                biHeight: -((MAX.1 * scale).ceil() as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 ..Default::default()
@@ -108,20 +106,18 @@ impl Canvas {
             self.target.SetDpi(96.0 * scale, 96.0 * scale);
             self.target.BeginDraw();
             self.target.Clear(Some(&rgba(0x000000, 0.0)));
-            // ClearType breaks on transparent windows
             self.target
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
+            // Cozy midnight plum panel base
             let brush = self
                 .target
-                .CreateSolidColorBrush(&rgba(0x111111, 1.0), None)?;
+                .CreateSolidColorBrush(&rgba(0x1E1B24, 1.0), None)?;
             let radius = RADIUS.min(h / 2.0);
-            self.target
-                .FillRoundedRectangle(&ui::rounded(0.0, 0.0, w, h, radius), &brush);
+            let body = ui::rounded(0.0, 0.0, w, h, radius);
+            self.target.FillRoundedRectangle(&body, &brush);
 
-            // eyes are 8x13 with a 7px gap, centered in the 45px header
             let (glow, offset) = crate::prefs::read(|p| (p.glow, p.top_offset));
-            // flush with the screen edge: square off the top corners
             if offset == 0 {
                 let top = D2D_RECT_F {
                     left: 0.0,
@@ -131,35 +127,57 @@ impl Canvas {
                 };
                 self.target.FillRectangle(&top, &brush);
             }
+
+            // Subtle inner outline (lightweight, no shadow buffer needed)
+            brush.SetColor(&rgba(0xD8BBFF, 0.14));
+            let border = ui::rounded(0.5, 0.5, w - 1.0, h - 1.0, radius);
+            self.target.DrawRoundedRectangle(&border, &brush, 1.0, None);
+
+            // Eyes + cute pastel blush cheeks
             let eyes = crate::notch::eyes_center(w, view.open);
-            for x in [eyes - 7.5 + view.look, eyes + 7.5 + view.look] {
+            for (side, x) in [-1.0_f32, 1.0_f32]
+                .into_iter()
+                .zip([eyes - 7.5 + view.look, eyes + 7.5 + view.look])
+            {
                 let oval = |grow: f32| D2D1_ELLIPSE {
                     point: Vector2 {
                         X: x,
-                        Y: NOTCH.1 / 2.0,
+                        Y: NOTCH.1 / 2.0 - 1.0,
                     },
                     radiusX: 4.0 + grow,
-                    radiusY: 6.5 * view.eye + grow,
+                    radiusY: 6.2 * view.eye + grow,
                 };
                 if glow {
-                    brush.SetColor(&rgba(0x8bdfff, 0.12));
+                    brush.SetColor(&rgba(0xD8BBFF, 0.12));
                     self.target.FillEllipse(&oval(4.0), &brush);
                     self.target.FillEllipse(&oval(2.0), &brush);
                 }
-                brush.SetColor(&rgba(0xe6f7ff, 1.0));
+                brush.SetColor(&rgba(0xFFF6FA, 1.0));
                 self.target.FillEllipse(&oval(0.0), &brush);
+
+                // Rosy blush cheek slightly below & outward from each eye
+                brush.SetColor(&rgba(0xFF9EB5, 0.72));
+                self.target.FillEllipse(
+                    &D2D1_ELLIPSE {
+                        point: Vector2 {
+                            X: x + side * 6.0,
+                            Y: NOTCH.1 / 2.0 + 7.5,
+                        },
+                        radiusX: 4.2,
+                        radiusY: 2.2,
+                    },
+                    &brush,
+                );
             }
 
             crate::notch::draw(&self.target, &brush, &self.fonts, view.open, w);
 
-            // the panel fades in during the last part of the expand
             let alpha = ((view.open - 0.6) / 0.4).clamp(0.0, 1.0);
             if alpha > 0.0 {
                 ui::panel(&self.target, &brush, &self.fonts, view, w, h, alpha);
             }
             self.target.EndDraw(None, None)?;
 
-            // centered at the top of the chosen screen
             let screen = crate::system::screen_rect();
             let position = POINT {
                 x: (screen.left + screen.right - size.cx) / 2,

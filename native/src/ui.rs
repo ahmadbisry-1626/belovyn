@@ -37,13 +37,18 @@ pub struct View {
 }
 
 pub struct Fonts {
-    pub time: IDWriteTextFormat, // in struct Fonts
-    pub date: IDWriteTextFormat, // in struct Fonts
-    pub icon: IDWriteTextFormat, // in struct Fonts
+    pub time: IDWriteTextFormat,
+    pub date: IDWriteTextFormat,
+    pub icon: IDWriteTextFormat,
+    pub icon_centered: IDWriteTextFormat,
     tab: IDWriteTextFormat,
     pub body: IDWriteTextFormat,
     pub label: IDWriteTextFormat,
-    widths: [f32; 6], // tab label widths, measured once
+    pub tile_title: IDWriteTextFormat,
+    pub tile_sub: IDWriteTextFormat,
+    pub hero: IDWriteTextFormat,
+    pub mini_label: IDWriteTextFormat,
+    widths: [f32; 6],
 }
 
 pub fn utf16(s: &str) -> Vec<u16> {
@@ -55,7 +60,6 @@ impl Fonts {
         unsafe {
             let factory: IDWriteFactory5 = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
 
-            // load Fredoka from inside the exe, nothing to install
             let loader = factory.CreateInMemoryFontFileLoader()?;
             factory.RegisterFontFileLoader(&loader)?;
             let file = loader.CreateInMemoryFontFileReference(
@@ -85,9 +89,24 @@ impl Fonts {
                     Ok(format)
                 };
 
-            let tab = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_MEDIUM, 11.0)?;
+            let tab = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0)?;
             let body = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            let icon_centered = format(
+                w!("Segoe MDL2 Assets"),
+                false,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                14.0,
+            )?;
+            icon_centered.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+
+            let tile_title = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5)?;
+            let tile_sub = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 9.5)?;
+
+            let hero = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_BOLD, 26.0)?;
+            let mini_label = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_MEDIUM, 9.5)?;
+            mini_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
             let mut widths = [0.0; 6];
             for (width, (label, _)) in widths.iter_mut().zip(TABS) {
@@ -98,7 +117,7 @@ impl Fonts {
             }
 
             Ok(Self {
-                time: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.0)?,
+                time: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
                 date: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 10.5)?,
                 icon: format(
                     w!("Segoe MDL2 Assets"),
@@ -106,16 +125,20 @@ impl Fonts {
                     DWRITE_FONT_WEIGHT_NORMAL,
                     ICON_W,
                 )?,
+                icon_centered,
                 label: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
                 tab,
                 body,
+                tile_title,
+                tile_sub,
+                hero,
+                mini_label,
                 widths,
             })
         }
     }
 }
 
-// 0xRRGGBB plus alpha
 pub fn rgba(hex: u32, a: f32) -> D2D1_COLOR_F {
     let channel = |shift: u32| ((hex >> shift) & 0xff) as f32 / 255.0;
     D2D1_COLOR_F {
@@ -144,7 +167,7 @@ fn tab_width(panel_width: f32) -> f32 {
 }
 
 pub fn gear_at(x: f32, y: f32, panel_width: f32) -> bool {
-    x >= panel_width - PAD - 24.0 && y < 40.0
+    x >= panel_width - PAD - 28.0 && y < 42.0
 }
 
 pub fn tab_at(x: f32, y: f32, panel_width: f32) -> Option<usize> {
@@ -182,7 +205,6 @@ fn clock() -> (String, String) {
     (time, date)
 }
 
-// Everything that only shows when expanded
 pub fn panel(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -215,36 +237,42 @@ pub fn panel(
     };
 
     let (time, date) = clock();
-    text(&time, &fonts.time, 0xffffff, [PAD, 6.0, 200.0, 25.0]);
-    text(&date, &fonts.date, 0x888888, [PAD, 24.0, 200.0, 39.0]);
+    text(&time, &fonts.time, 0xFFF6FA, [PAD, 6.0, 200.0, 25.0]);
+    text(&date, &fonts.date, 0xB6AFC4, [PAD, 24.0, 200.0, 39.0]);
 
-    // gear: opens the settings window
+    // Circular gear button pill
+    let gx = width - PAD - 26.0;
+    fill(rounded(gx, 9.0, 26.0, 26.0, 13.0), 0x2B2635, 1.0);
     text(
         "\u{E713}",
-        &fonts.icon,
-        0x888888,
-        [width - PAD - 14.0, 10.0, width - PAD, 34.0],
+        &fonts.icon_centered,
+        0xC7BFD6,
+        [gx, 9.0, gx + 26.0, 35.0],
     );
+
+    // Recessed tab capsule
     let tab_w = tab_width(width);
     fill(
-        rounded(PAD, PILL_TOP, width - PAD * 2.0, PILL_H, 11.0),
-        0xffffff,
-        0.05,
+        rounded(PAD, PILL_TOP, width - PAD * 2.0, PILL_H, 16.0),
+        0x16131C,
+        0.95,
     );
+
+    // Puffy pastel lavender active glider pill
     let glider = PAD + 3.0 + tab_w * view.pill;
     fill(
-        rounded(glider, PILL_TOP + 3.0, tab_w, 26.0, 8.0),
-        0x8bdfff,
-        0.12,
+        rounded(glider, PILL_TOP + 3.0, tab_w, 26.0, 13.0),
+        0xD8BBFF,
+        0.96,
     );
 
     for (i, (label, icon)) in TABS.iter().enumerate() {
         let color = if i == view.tab {
-            0x8bdfff
+            0x1E1B24
         } else if view.hover == Some(i) {
-            0xdddddd
+            0xF3EEFF
         } else {
-            0x777777
+            0xA69EB8
         };
         let content = ICON_W + GAP + fonts.widths[i];
         let x = PAD + 3.0 + tab_w * i as f32 + (tab_w - content) / 2.0;
@@ -256,11 +284,10 @@ pub fn panel(
             color,
             [x + ICON_W + GAP, top, x + content + 4.0, bottom],
         );
-        // green dot on Alerts until you open it
         if i == 2 && view.tab != 2 && crate::notifs::state().unread {
             fill(
                 rounded(x + content + 4.0, top + 6.0, 5.0, 5.0, 2.5),
-                0x6ee7a0,
+                0x9DF3C4,
                 1.0,
             );
         }
@@ -283,7 +310,7 @@ pub fn panel(
         text(
             &body,
             &fonts.body,
-            0xaaaaaa,
+            0xB6AFC4,
             [PAD, 87.0, width - PAD, height - 6.0],
         );
     }
