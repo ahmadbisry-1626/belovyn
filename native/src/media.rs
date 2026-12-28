@@ -24,6 +24,7 @@ use windows::{
 
 pub const WM_MEDIA: u32 = WM_APP + 2;
 pub const ART: u32 = 192; // square cover in pixels
+pub const DEFAULT_TINT: u32 = 0xD4BBFF; // lavender, when there is no cover
 const WIN_EPOCH_OFFSET_TICKS: i64 = 116_444_736_000_000_000;
 
 #[derive(Clone)]
@@ -35,6 +36,7 @@ pub struct Track {
     position_ms: u64,
     read_at: Instant,
     pub art: Option<Vec<u8>>, // premultiplied BGRA, ART x ART
+    pub tint: u32,            // accent color picked from the cover
 }
 
 impl Track {
@@ -114,6 +116,7 @@ fn read(session: &Session) -> Option<Track> {
         position_ms: (position.max(0) / 10_000) as u64,
         read_at: Instant::now(),
         art: None,
+        tint: DEFAULT_TINT,
     })
 }
 
@@ -152,6 +155,33 @@ pub fn decode_square(
         )?
         .get()?;
     Ok(data.DetachPixelData()?.to_vec())
+}
+
+// A pastel version of the cover's main color, favoring vivid pixels
+fn tint(pixels: &[u8]) -> u32 {
+    let mut sum = [0.0_f32; 4]; // red, green, blue, weight
+    for p in pixels.chunks_exact(4).step_by(4) {
+        let [b, g, r] = [p[0], p[1], p[2]].map(|c| f32::from(c) / 255.0);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let sat = if max > 0.0 { (max - min) / max } else { 0.0 };
+        let weight = 0.02 + sat * sat * max;
+        for (total, value) in sum.iter_mut().zip([r, g, b, 1.0]) {
+            *total += value * weight;
+        }
+    }
+    let [r, g, b, weight] = sum;
+    let [r, g, b] = [r, g, b].map(|c| c / weight.max(0.001));
+    let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+    let spread = max - min;
+    let saturation = spread / (1.0 - (max + min - 1.0).abs()).max(0.001);
+    if saturation < 0.08 {
+        return 0xC8C0D6; // black and white cover
+    }
+    // same hue, fixed lightness so it reads well on the dark panel
+    let chroma = (1.0 - (2.0_f32 * 0.76 - 1.0).abs()) * saturation.clamp(0.45, 0.85);
+    let low = 0.76 - chroma / 2.0;
+    let channel = |c: f32| ((low + (c - min) / spread * chroma) * 255.0).round() as u32;
+    channel(r) << 16 | channel(g) << 8 | channel(b)
 }
 
 // Keeps the event subscriptions for one player, unsubscribes on drop
@@ -221,6 +251,7 @@ pub fn start(hwnd: HWND) {
                     .filter(|old| old.title == track.title && old.artist == track.artist)
                     .and_then(|old| old.art.clone());
                 track.art = cached.or_else(|| read_art(&b.session).ok());
+                track.tint = track.art.as_deref().map_or(DEFAULT_TINT, tint);
             }
             *now() = track;
             crate::lyrics::request(window);

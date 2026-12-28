@@ -105,6 +105,7 @@ impl Canvas {
             self.target.BindDC(self.dc, &area)?;
             self.target.SetDpi(96.0 * scale, 96.0 * scale);
             self.target.BeginDraw();
+            crate::fx::begin_frame();
             self.target.Clear(Some(&rgba(0x000000, 0.0)));
             self.target
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
@@ -130,7 +131,8 @@ impl Canvas {
 
             // Subtle inner outline (lightweight, no shadow buffer needed)
             brush.SetColor(&rgba(0xD8BBFF, 0.14));
-            let border = ui::rounded(0.5, 0.5, w - 1.0, h - 1.0, radius);
+            let top = if offset == 0 { -radius } else { 0.5 };
+            let border = ui::rounded(0.5, top, w - 1.0, h - 0.5 - top, radius);
             self.target.DrawRoundedRectangle(&border, &brush, 1.0, None);
 
             // Eyes + cute pastel blush cheeks

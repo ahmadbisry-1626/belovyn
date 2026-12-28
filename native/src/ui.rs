@@ -243,6 +243,7 @@ pub fn panel(
     // Circular gear button pill
     let gx = width - PAD - 26.0;
     fill(rounded(gx, 9.0, 26.0, 26.0, 13.0), 0x2B2635, 1.0);
+    crate::fx::zone([gx, 9.0, 26.0, 26.0]).glow(target, brush, 13.0, alpha);
     text(
         "\u{E713}",
         &fonts.icon_centered,
@@ -277,6 +278,8 @@ pub fn panel(
         let content = ICON_W + GAP + fonts.widths[i];
         let x = PAD + 3.0 + tab_w * i as f32 + (tab_w - content) / 2.0;
         let (top, bottom) = (PILL_TOP + 3.0, PILL_TOP + 29.0);
+        let tab = [PAD + 3.0 + tab_w * i as f32, top, tab_w, 26.0];
+        crate::fx::zone(tab).glow(target, brush, 13.0, alpha);
         text(icon, &fonts.icon, color, [x, top, x + ICON_W + 2.0, bottom]);
         text(
             label,

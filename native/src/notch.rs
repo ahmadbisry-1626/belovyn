@@ -145,7 +145,9 @@ pub fn draw(
     let Some(content) = content() else { return };
     let line = content.text;
     if content.alert {
-        let edge = rounded(0.75, 0.75, width - 1.5, 43.5, 21.75);
+        let flush = crate::prefs::read(|p| p.top_offset) == 0;
+        let top = if flush { -24.0 } else { 0.75 };
+        let edge = rounded(0.75, top, width - 1.5, 44.25 - top, 21.75);
         unsafe {
             brush.SetColor(&rgba(0x6ee7a0, 0.8 * alpha));
             target.DrawRoundedRectangle(&edge, brush, 1.5, None);

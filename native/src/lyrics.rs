@@ -192,6 +192,16 @@ pub fn line(track: &Track) -> Option<String> {
         None => "♪".to_string(),
     })
 }
+// Every line with its start time, plus the one being sung (None if no lyrics)
+pub fn with<R>(track: &Track, f: impl FnOnce(&[(u64, String)], Option<usize>) -> R) -> Option<R> {
+    let song = song();
+    if song.key != key(track) || song.lines.is_empty() {
+        return None;
+    }
+    let position = track.position() + LEAD_MS;
+    let next = song.lines.partition_point(|l| l.0 <= position);
+    Some(f(&song.lines, next.checked_sub(1)))
+}
 
 // Milliseconds until the next line, so nothing has to poll
 pub fn next_in(track: &Track) -> Option<u32> {

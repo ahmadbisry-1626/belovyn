@@ -1,5 +1,5 @@
 use crate::{
-    calculator, clipboard, eyedropper, notes, pen, sysmon, timers,
+    calculator, clipboard, eyedropper, fx, notes, pen, sysmon, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::cell::Cell;
@@ -24,13 +24,13 @@ const CARD_H: f32 = 72.0; // 72*2 + 8 = 152 pas
 const BADGE: f32 = 30.0;
 
 const ACCENT_SYSTEM: u32 = 0x9DF3C4; // mint
-const ACCENT_CLIP: u32 = 0xFFE599;   // butter yellow
-const ACCENT_NOTES: u32 = 0xFFC4A3;  // soft peach
-const ACCENT_TIMER: u32 = 0xA6DAFF;  // baby blue
-const ACCENT_CALC: u32 = 0xD4BBFF;   // soft lavender
-const ACCENT_DROP: u32 = 0xFFB3D9;   // bubblegum pink
-const ACCENT_DRAW: u32 = 0xA8EDE2;   // soft aqua
-const ACCENT_WARN: u32 = 0xF08A70;   // coral saat > 85%
+const ACCENT_CLIP: u32 = 0xFFE599; // butter yellow
+const ACCENT_NOTES: u32 = 0xFFC4A3; // soft peach
+const ACCENT_TIMER: u32 = 0xA6DAFF; // baby blue
+const ACCENT_CALC: u32 = 0xD4BBFF; // soft lavender
+const ACCENT_DROP: u32 = 0xFFB3D9; // bubblegum pink
+const ACCENT_DRAW: u32 = 0xA8EDE2; // soft aqua
+const ACCENT_WARN: u32 = 0xF08A70; // coral saat > 85%
 
 thread_local!(static OPEN: Cell<Option<usize>> = const { Cell::new(None) });
 
@@ -40,13 +40,13 @@ fn tile_rect(index: usize) -> (f32, f32, f32, f32) {
     let row = |r: usize| TOP + (CARD_H + GAP) * r as f32;
 
     match index {
-        0 => (PAD, TOP, SYS_W, AREA_H),         // System (hero kiri)
-        1 => (col(0), row(0), CARD_W, CARD_H),  // Clipboard
-        2 => (col(1), row(0), CARD_W, CARD_H),  // Notes
-        3 => (col(2), row(0), CARD_W, CARD_H),  // Timer
-        4 => (col(0), row(1), CARD_W, CARD_H),  // Calc
-        5 => (col(1), row(1), CARD_W, CARD_H),  // Pick (Eyedropper)
-        6 => (col(2), row(1), CARD_W, CARD_H),  // Draw
+        0 => (PAD, TOP, SYS_W, AREA_H),        // System (hero kiri)
+        1 => (col(0), row(0), CARD_W, CARD_H), // Clipboard
+        2 => (col(1), row(0), CARD_W, CARD_H), // Notes
+        3 => (col(2), row(0), CARD_W, CARD_H), // Timer
+        4 => (col(0), row(1), CARD_W, CARD_H), // Calc
+        5 => (col(1), row(1), CARD_W, CARD_H), // Pick (Eyedropper)
+        6 => (col(2), row(1), CARD_W, CARD_H), // Draw
         _ => (0.0, 0.0, 0.0, 0.0),
     }
 }
@@ -58,13 +58,17 @@ pub fn draw(
     width: f32,
     alpha: f32,
 ) {
-    match OPEN.get() {
-        Some(0) => return sysmon::draw(target, brush, fonts, width, alpha),
-        Some(1) => return clipboard::draw(target, brush, fonts, width, alpha),
-        Some(2) => return notes::draw(target, brush, fonts, width, alpha),
-        Some(3) => return timers::draw(target, brush, fonts, width, alpha),
-        Some(4) => return calculator::draw(target, brush, fonts, width, alpha),
-        _ => {}
+    if let Some(page) = OPEN.get() {
+        match page {
+            0 => sysmon::draw(target, brush, fonts, width, alpha),
+            1 => clipboard::draw(target, brush, fonts, width, alpha),
+            2 => notes::draw(target, brush, fonts, width, alpha),
+            3 => timers::draw(target, brush, fonts, width, alpha),
+            _ => calculator::draw(target, brush, fonts, width, alpha),
+        }
+        // every tool page has its Back button here
+        fx::zone([PAD, 88.0, 62.0, 20.0]).glow(target, brush, 10.0, alpha);
+        return;
     }
 
     let draw_text = |s: &str, format: &IDWriteTextFormat, rect: D2D_RECT_F| unsafe {
@@ -111,7 +115,12 @@ pub fn draw(
         draw_text(
             "\u{E9D9}",
             &fonts.icon_centered,
-            D2D_RECT_F { left: bx, top: by, right: bx + BADGE, bottom: by + BADGE },
+            D2D_RECT_F {
+                left: bx,
+                top: by,
+                right: bx + BADGE,
+                bottom: by + BADGE,
+            },
         );
 
         // Pill "Live" kanan atas + titik indikator
@@ -124,7 +133,12 @@ pub fn draw(
         draw_text(
             "Live",
             &fonts.tile_sub,
-            D2D_RECT_F { left: px + 16.0, top: py, right: px + 44.0, bottom: py + 20.0 },
+            D2D_RECT_F {
+                left: px + 16.0,
+                top: py,
+                right: px + 44.0,
+                bottom: py + 20.0,
+            },
         );
 
         // Angka CPU besar + label
@@ -133,13 +147,23 @@ pub fn draw(
         draw_text(
             &cpu_str,
             &fonts.hero,
-            D2D_RECT_F { left: x + 12.0, top: y + 52.0, right: x + 98.0, bottom: y + 86.0 },
+            D2D_RECT_F {
+                left: x + 12.0,
+                top: y + 52.0,
+                right: x + 98.0,
+                bottom: y + 86.0,
+            },
         );
         brush.SetColor(&rgba(0xC8C0D6, alpha));
         draw_text(
             "CPU",
             &fonts.tile_sub,
-            D2D_RECT_F { left: x + 94.0, top: y + 63.0, right: x + w - 12.0, bottom: y + 82.0 },
+            D2D_RECT_F {
+                left: x + 94.0,
+                top: y + 63.0,
+                right: x + w - 12.0,
+                bottom: y + 82.0,
+            },
         );
         draw_bar(x + 12.0, y + 89.0, w - 24.0, 6.0, cpu, ACCENT_SYSTEM);
 
@@ -148,25 +172,35 @@ pub fn draw(
         draw_text(
             "RAM",
             &fonts.tile_sub,
-            D2D_RECT_F { left: x + 12.0, top: y + 106.0, right: x + 64.0, bottom: y + 122.0 },
+            D2D_RECT_F {
+                left: x + 12.0,
+                top: y + 106.0,
+                right: x + 64.0,
+                bottom: y + 122.0,
+            },
         );
         let ram_str = format!("{ram:.0}%");
         brush.SetColor(&rgba(0xFFF6FA, alpha));
         draw_text(
             &ram_str,
             &fonts.tile_sub,
-            D2D_RECT_F { left: x + w - 42.0, top: y + 106.0, right: x + w - 12.0, bottom: y + 122.0 },
+            D2D_RECT_F {
+                left: x + w - 42.0,
+                top: y + 106.0,
+                right: x + w - 12.0,
+                bottom: y + 122.0,
+            },
         );
         draw_bar(x + 12.0, y + 126.0, w - 24.0, 5.0, ram, ACCENT_TIMER);
 
         // --- 1..=6. COMPACT 3x2 BENTO GRID ---
         let items = [
-            (1usize, "Clipboard", "History",   "\u{E77F}", ACCENT_CLIP),
-            (2usize, "Notes",     "Quick pad", "\u{E70B}", ACCENT_NOTES),
-            (3usize, "Timer",     "Focus",     "\u{E916}", ACCENT_TIMER),
-            (4usize, "Calc",      "Math",      "\u{E8EF}", ACCENT_CALC),
-            (5usize, "Pick",      "Color hex", "\u{EF3C}", ACCENT_DROP),
-            (6usize, "Draw",      "Sketch",    "\u{E70F}", ACCENT_DRAW),
+            (1usize, "Clipboard", "History", "\u{E77F}", ACCENT_CLIP),
+            (2usize, "Notes", "Quick pad", "\u{E70B}", ACCENT_NOTES),
+            (3usize, "Timer", "Focus", "\u{E916}", ACCENT_TIMER),
+            (4usize, "Calc", "Math", "\u{E8EF}", ACCENT_CALC),
+            (5usize, "Pick", "Color hex", "\u{EF3C}", ACCENT_DROP),
+            (6usize, "Draw", "Sketch", "\u{E70F}", ACCENT_DRAW),
         ];
 
         for (idx, label, sub, glyph, accent) in items {
@@ -181,7 +215,12 @@ pub fn draw(
             draw_text(
                 glyph,
                 &fonts.icon_centered,
-                D2D_RECT_F { left: bx, top: by, right: bx + BADGE, bottom: by + BADGE },
+                D2D_RECT_F {
+                    left: bx,
+                    top: by,
+                    right: bx + BADGE,
+                    bottom: by + BADGE,
+                },
             );
 
             let tx = bx + BADGE + 8.0;
@@ -190,14 +229,30 @@ pub fn draw(
             draw_text(
                 label,
                 &fonts.tile_title,
-                D2D_RECT_F { left: tx, top: y + 18.0, right: tr, bottom: y + 36.0 },
+                D2D_RECT_F {
+                    left: tx,
+                    top: y + 18.0,
+                    right: tr,
+                    bottom: y + 36.0,
+                },
             );
             brush.SetColor(&rgba(0xC8C0D6, alpha));
             draw_text(
                 sub,
                 &fonts.tile_sub,
-                D2D_RECT_F { left: tx, top: y + 36.0, right: tr, bottom: y + 52.0 },
+                D2D_RECT_F {
+                    left: tx,
+                    top: y + 36.0,
+                    right: tr,
+                    bottom: y + 52.0,
+                },
             );
+        }
+
+        for i in 0..7 {
+            let (x, y, w, h) = tile_rect(i);
+            let radius = if i == 0 { 16.0 } else { 14.0 };
+            fx::zone([x, y, w, h]).glow(target, brush, radius, alpha);
         }
     }
 }
@@ -237,6 +292,11 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
             sysmon::sample();
         }
     }
+}
+
+// The calculator accepts typing
+pub fn typing() -> bool {
+    OPEN.get() == Some(4)
 }
 
 pub fn scroll(down: bool) {

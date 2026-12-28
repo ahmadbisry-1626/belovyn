@@ -6,7 +6,9 @@ mod calendar;
 mod clipboard;
 mod draw;
 mod eyedropper;
+mod fx;
 mod lyrics;
+mod lyrics_view;
 mod media;
 mod media_page;
 mod notch;
@@ -23,6 +25,7 @@ mod timers;
 mod tools;
 mod tray;
 mod ui;
+mod volume;
 mod weather;
 
 use std::{cell::RefCell, time::Instant};
@@ -126,6 +129,9 @@ fn schedule_clock(hwnd: HWND) {
 }
 
 impl App {
+    fn typing(&self, hwnd: HWND) -> bool {
+        self.tab == 0 && self.open.to > 0.0 && tools::typing() && unsafe { GetFocus() } == hwnd
+    }
     fn set_open(&mut self, hwnd: HWND, to: f32) {
         if self.open.to == to {
             return;
@@ -179,7 +185,7 @@ impl App {
         let tweening = [&self.open, &self.pill, &self.look]
             .iter()
             .any(|t| t.start.is_some());
-        let moving = tweening || notch::animating();
+        let moving = tweening || notch::animating() || lyrics_view::animating() || fx::animating();
 
         if !moving && self.blink.is_none() {
             unsafe {
@@ -207,6 +213,13 @@ impl App {
         if let Err(e) = self.canvas.render(hwnd, &view) {
             eprintln!("render failed: {e}");
         }
+        if lyrics_view::animating() || fx::animating() {
+            animate(hwnd);
+        }
+        // the wave keeps moving while music plays on the Media tab
+        let wave =
+            view.open > 0.0 && view.tab == 1 && media::now().as_ref().is_some_and(|t| t.playing);
+        fx::keep_alive(hwnd, wave);
     }
 }
 
@@ -224,18 +237,63 @@ fn track_leave(hwnd: HWND) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    // hover, press and cursor feedback for the whole island
+    if fx::mouse(hwnd, msg, lp) {
+        with_app(|app| app.render(hwnd));
+    }
     match msg {
+        WM_SETCURSOR => {
+            fx::set_cursor();
+            return LRESULT(1);
+        }
+        WM_TIMER if wp.0 == fx::ALIVE => with_app(|app| app.render(hwnd)),
         WM_MOUSEMOVE => with_app(|app| {
             track_leave(hwnd);
             if system::hover(hwnd, app.open.to > 0.0) {
                 app.set_open(hwnd, 1.0);
             }
             app.set_hover(hwnd, app.tab_at(lp));
+            // wp & 1: the left button is held, so this is a drag
+            if wp.0 & 1 != 0
+                && app.tab == 1
+                && media_page::drag(lp, app.canvas.scale(), draw::width(app.open.value))
+            {
+                app.render(hwnd);
+            }
+        }),
+        WM_LBUTTONDOWN => with_app(|app| {
+            if app.tab == 1
+                && app.open.value >= 0.9
+                && media_page::press(lp, app.canvas.scale(), draw::width(app.open.value))
+            {
+                app.render(hwnd);
+            }
         }),
         WM_MOUSELEAVE => with_app(|app| {
             system::stop_hover(hwnd);
             app.set_hover(hwnd, None);
-            app.set_open(hwnd, 0.0);
+            if !app.typing(hwnd) {
+                app.set_open(hwnd, 0.0);
+            }
+        }),
+        WM_CHAR => with_app(|app| {
+            let typed = char::from_u32(wp.0 as u32);
+            if app.typing(hwnd) && typed.is_some_and(calculator::key) {
+                app.render(hwnd);
+            }
+        }),
+        // clicked somewhere else while typing: close the panel
+        WM_KILLFOCUS => with_app(|app| {
+            let (mut cursor, mut area) = (POINT::default(), RECT::default());
+            unsafe {
+                let _ = GetCursorPos(&mut cursor);
+                let _ = GetWindowRect(hwnd, &mut area);
+            }
+            let inside = (area.left..area.right).contains(&cursor.x)
+                && (area.top..area.bottom).contains(&cursor.y);
+            if !inside {
+                app.set_open(hwnd, 0.0);
+            }
         }),
         WM_LBUTTONUP => with_app(|app| {
             let scale = app.canvas.scale();
@@ -251,11 +309,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 animate(hwnd);
             } else if app.tab == 1 && app.open.value >= 0.9 {
                 media_page::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                app.render(hwnd);
             } else if app.tab == 2 && app.open.value >= 0.9 {
                 notif_page::click(lp, app.canvas.scale(), draw::width(app.open.value));
                 app.render(hwnd);
             } else if app.tab == 0 && app.open.value >= 0.9 {
                 tools::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                // the island never takes focus by itself, so ask for the keyboard
+                if tools::typing() {
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                }
                 app.render(hwnd);
             } else if app.tab == 3 && app.open.value >= 0.9 {
                 shelf::click(lp, app.canvas.scale(), draw::width(app.open.value));
@@ -290,6 +356,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let down = ((wp.0 >> 16) as i16) < 0;
                 match app.tab {
                     0 => tools::scroll(down),
+                    1 => {
+                        if !lyrics_view::scroll(down) {
+                            volume::step(down);
+                        }
+                    }
                     2 => notif_page::scroll(down),
                     3 => shelf::scroll(down),
                     4 => calendar::scroll(down),
@@ -318,8 +389,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.render(hwnd);
         }),
         WM_TIMER if wp.0 == TICK => with_app(|app| {
-            let playing = app.tab == 1 && media::now().as_ref().is_some_and(|t| t.playing);
-            if playing || (app.tab == 0 && tools::tick()) {
+            // Media redraws every second for the progress bar and volume keys
+            if app.tab == 1 || (app.tab == 0 && tools::tick()) {
                 app.render(hwnd);
             }
         }),

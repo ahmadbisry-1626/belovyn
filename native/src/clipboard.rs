@@ -1,4 +1,7 @@
-use crate::ui::{Fonts, rgba, rounded, utf16};
+use crate::{
+    fx,
+    ui::{Fonts, rgba, rounded, utf16},
+};
 use std::{
     cell::{Cell, RefCell},
     collections::HashMap,
@@ -151,9 +154,7 @@ unsafe fn bytes(format: u32) -> Option<Vec<u8>> {
 }
 
 fn layout(dib: &[u8]) -> Option<(i32, i32, usize, usize)> {
-    let number = |at: usize| {
-        Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?))
-    };
+    let number = |at: usize| Some(u32::from_le_bytes(dib.get(at..at + 4)?.try_into().ok()?));
 
     let header = number(0)? as usize;
     let (width, height) = (number(4)? as i32, (number(8)? as i32).checked_abs()?);
@@ -390,7 +391,6 @@ fn draw_thumb(
     }
 }
 
-
 pub fn capture() {
     let Some(entry) = read_entry() else {
         return;
@@ -446,9 +446,19 @@ fn describe(item: &str) -> (&'static str, u32, String, String) {
             .trim_start_matches("pub ")
             .trim_start_matches("async ");
 
-        ["fn ", "struct ", "enum ", "impl ", "const ", "static ", "function ", "class ", "interface "]
-            .iter()
-            .any(|p| line.starts_with(p))
+        [
+            "fn ",
+            "struct ",
+            "enum ",
+            "impl ",
+            "const ",
+            "static ",
+            "function ",
+            "class ",
+            "interface ",
+        ]
+        .iter()
+        .any(|p| line.starts_with(p))
     });
 
     let is_code = declaration.is_some()
@@ -475,7 +485,12 @@ fn describe(item: &str) -> (&'static str, u32, String, String) {
         format!("{} chars", text.chars().count())
     };
 
-    (icon, color, truncate(title, 54), format!("{kind}  \u{B7}  {size}"))
+    (
+        icon,
+        color,
+        truncate(title, 54),
+        format!("{kind}  \u{B7}  {size}"),
+    )
 }
 
 /// Up to four preview lines, starting at the most telling one.
@@ -492,7 +507,11 @@ fn preview(item: &str, title: &str) -> Vec<String> {
     // A single long line wraps across the card.
     if lines.len() == 1 {
         let chars: Vec<char> = lines[0].chars().collect();
-        return chars.chunks(LINE).take(4).map(|c| c.iter().collect()).collect();
+        return chars
+            .chunks(LINE)
+            .take(4)
+            .map(|c| c.iter().collect())
+            .collect();
     }
 
     lines.iter().take(4).map(|l| truncate(l, LINE)).collect()
@@ -519,7 +538,12 @@ pub fn draw(
         target.DrawText(
             &utf16(s),
             format,
-            &D2D_RECT_F { left: r[0], top: r[1], right: r[2], bottom: r[3] },
+            &D2D_RECT_F {
+                left: r[0],
+                top: r[1],
+                right: r[2],
+                bottom: r[3],
+            },
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
@@ -529,20 +553,50 @@ pub fn draw(
     let right = width - PAD;
 
     fill(PAD, 88.0, 62.0, 20.0, 10.0, CHIP_BG);
-    text("\u{2039} Back", &fonts.mini_label, INK_MAIN, [PAD, 88.0, PAD + 62.0, 108.0]);
-    text("Clipboard", &fonts.tile_title, INK_MAIN, [PAD + 72.0, 88.0, PAD + 140.0, 108.0]);
+    text(
+        "\u{2039} Back",
+        &fonts.mini_label,
+        INK_MAIN,
+        [PAD, 88.0, PAD + 62.0, 108.0],
+    );
+    text(
+        "Clipboard",
+        &fonts.tile_title,
+        INK_MAIN,
+        [PAD + 72.0, 88.0, PAD + 140.0, 108.0],
+    );
 
     ITEMS.with_borrow(|items| {
         if items.is_empty() {
             fill(PAD, TOP, right - PAD, CARD_H, 12.0, ROW_BG);
-            text("Clipboard is empty", &fonts.body, INK_MAIN, [PAD, TOP + 40.0, right, TOP + 65.0]);
-            text("Copy text, links, or screenshots to see them here", &fonts.mini_label, INK_SUB,
-                [PAD, TOP + 70.0, right, TOP + 92.0]);
+            text(
+                "Clipboard is empty",
+                &fonts.body,
+                INK_MAIN,
+                [PAD, TOP + 40.0, right, TOP + 65.0],
+            );
+            text(
+                "Copy text, links, or screenshots to see them here",
+                &fonts.mini_label,
+                INK_SUB,
+                [PAD, TOP + 70.0, right, TOP + 92.0],
+            );
             return;
         }
 
-        text(&items.len().to_string(), &fonts.mini_label, INK_SUB, [PAD + 134.0, 89.0, PAD + 164.0, 107.0]);
-        text("Clear all", &fonts.mini_label, INK_SUB, [right - 55.0, 89.0, right, 107.0]);
+        text(
+            &items.len().to_string(),
+            &fonts.mini_label,
+            INK_SUB,
+            [PAD + 134.0, 89.0, PAD + 164.0, 107.0],
+        );
+        fx::zone([right - 55.0, 89.0, 55.0, 18.0]).glow(target, brush, 9.0, alpha);
+        text(
+            "Clear all",
+            &fonts.mini_label,
+            INK_SUB,
+            [right - 55.0, 89.0, right, 107.0],
+        );
 
         let offset = OFFSET.get();
         let cw = card_width(width);
@@ -552,12 +606,26 @@ pub fn draw(
             let copied = LAST_COPIED.get() == Some(offset + col);
 
             let (icon, _, kind, size, lines) = if item.starts_with(IMAGE) {
-                ("\u{EB9F}", ACCENT_IMG, "Image".to_string(), "Screenshot".to_string(), Vec::new())
+                (
+                    "\u{EB9F}",
+                    ACCENT_IMG,
+                    "Image".to_string(),
+                    "Screenshot".to_string(),
+                    Vec::new(),
+                )
             } else {
                 let (icon, color, title, subtitle) = describe(item);
-                let (kind, size) = subtitle.split_once("  \u{B7}  ").unwrap_or((subtitle.as_str(), ""));
+                let (kind, size) = subtitle
+                    .split_once("  \u{B7}  ")
+                    .unwrap_or((subtitle.as_str(), ""));
                 let title = title.trim_end_matches('\u{2026}');
-                (icon, color, kind.to_string(), size.to_string(), preview(item, title))
+                (
+                    icon,
+                    color,
+                    kind.to_string(),
+                    size.to_string(),
+                    preview(item, title),
+                )
             };
 
             let color = CANDY[(offset + col) % CANDY.len()];
@@ -574,10 +642,24 @@ pub fn draw(
 
             // Header
             fill(x + 8.0, TOP + 8.0, 30.0, 30.0, 9.0, color);
-            text(icon, &fonts.icon_centered, INK_DARK, [x + 15.0, TOP + 15.0, x + 31.0, TOP + 31.0]);
-            text(&kind, &fonts.date, INK_MAIN, [x + 46.0, TOP + 14.0, x + cw - 34.0, TOP + 32.0]);
-            text("\u{E711}", &fonts.icon_centered, INK_SUB,
-                [x + cw - 27.0, TOP + 10.0, x + cw - 11.0, TOP + 26.0]);
+            text(
+                icon,
+                &fonts.icon_centered,
+                INK_DARK,
+                [x + 15.0, TOP + 15.0, x + 31.0, TOP + 31.0],
+            );
+            text(
+                &kind,
+                &fonts.date,
+                INK_MAIN,
+                [x + 46.0, TOP + 14.0, x + cw - 34.0, TOP + 32.0],
+            );
+            text(
+                "\u{E711}",
+                &fonts.icon_centered,
+                INK_SUB,
+                [x + cw - 27.0, TOP + 10.0, x + cw - 11.0, TOP + 26.0],
+            );
 
             // Body
             if let Some(name) = item.strip_prefix(IMAGE) {
@@ -588,25 +670,54 @@ pub fn draw(
                 });
                 match &thumb {
                     Some(t) => draw_thumb(target, t, x + 10.0, TOP + 44.0, cw - 20.0, 56.0, alpha),
-                    None => text("Image missing", &fonts.tile_sub, INK_SUB,
-                        [x + 12.0, TOP + 56.0, x + cw - 12.0, TOP + 74.0]),
+                    None => text(
+                        "Image missing",
+                        &fonts.tile_sub,
+                        INK_SUB,
+                        [x + 12.0, TOP + 56.0, x + cw - 12.0, TOP + 74.0],
+                    ),
                 }
             } else {
                 for (i, line) in lines.iter().enumerate() {
                     let y = TOP + 44.0 + 15.0 * i as f32;
                     let ink = if i == 0 { INK_MAIN } else { INK_SUB };
-                    text(line, &fonts.tile_sub, ink, [x + 12.0, y, x + cw - 10.0, y + 16.0]);
+                    text(
+                        line,
+                        &fonts.tile_sub,
+                        ink,
+                        [x + 12.0, y, x + cw - 10.0, y + 16.0],
+                    );
                 }
             }
 
             // Footer
-            text(&size, &fonts.tile_sub, color,
-                [x + 12.0, TOP + 110.0, x + cw - 44.0, TOP + 126.0]);
+            text(
+                &size,
+                &fonts.tile_sub,
+                color,
+                [x + 12.0, TOP + 110.0, x + cw - 44.0, TOP + 126.0],
+            );
 
-            fill(x + cw - 36.0, TOP + 105.0, 26.0, 24.0, 8.0, if copied { ACCENT_OK } else { color });
+            fill(
+                x + cw - 36.0,
+                TOP + 105.0,
+                26.0,
+                24.0,
+                8.0,
+                if copied { ACCENT_OK } else { color },
+            );
             let mark = if copied { "\u{E73E}" } else { "\u{E8C8}" };
-            text(mark, &fonts.icon_centered, INK_DARK,
-                [x + cw - 31.0, TOP + 108.0, x + cw - 15.0, TOP + 124.0]);
+            text(
+                mark,
+                &fonts.icon_centered,
+                INK_DARK,
+                [x + cw - 31.0, TOP + 108.0, x + cw - 15.0, TOP + 124.0],
+            );
+
+            // hover: the whole card copies, the two small buttons on top
+            fx::zone([x, TOP, cw, CARD_H]).glow(target, brush, 14.0, alpha);
+            fx::zone([x + cw - 30.0, TOP + 7.0, 22.0, 22.0]).glow(target, brush, 11.0, alpha);
+            fx::zone([x + cw - 36.0, TOP + 105.0, 26.0, 24.0]).glow(target, brush, 8.0, alpha);
         }
 
         if items.len() > COLS {
@@ -615,7 +726,14 @@ pub fn draw(
             let progress = offset as f32 / (items.len() - COLS) as f32;
 
             fill(PAD, TOP + CARD_H + 4.0, track, 3.0, 1.5, CHIP_BG);
-            fill(PAD + (track - thumb_w) * progress, TOP + CARD_H + 4.0, thumb_w, 3.0, 1.5, ACCENT);
+            fill(
+                PAD + (track - thumb_w) * progress,
+                TOP + CARD_H + 4.0,
+                thumb_w,
+                3.0,
+                1.5,
+                ACCENT,
+            );
         }
     });
 }
