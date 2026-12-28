@@ -203,6 +203,22 @@ pub fn with<R>(track: &Track, f: impl FnOnce(&[(u64, String)], Option<usize>) ->
     Some(f(&song.lines, next.checked_sub(1)))
 }
 
+// How much of the current line has been sung, 0 to 1.
+// The lyrics only time whole lines, so the pace inside a line is estimated.
+pub fn sung(track: &Track) -> f32 {
+    with(track, |lines, current| {
+        let Some(i) = current else { return 1.0 };
+        let (start, text) = &lines[i];
+        let gap = lines.get(i + 1).map_or(u64::MAX, |next| next.0 - start);
+        // about 140 ms a letter, but always done before the next line
+        let guess = text.chars().count() as u64 * 140 + 500;
+        let length = guess.min(gap.saturating_mul(9) / 10).max(1);
+        let passed = (track.position() + LEAD_MS).saturating_sub(*start);
+        (passed as f32 / length as f32).min(1.0)
+    })
+    .unwrap_or(1.0)
+}
+
 // Milliseconds until the next line, so nothing has to poll
 pub fn next_in(track: &Track) -> Option<u32> {
     let song = song();

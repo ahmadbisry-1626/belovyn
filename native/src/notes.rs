@@ -1,4 +1,7 @@
-use crate::ui::{Fonts, rgba, rounded, utf16};
+use crate::{
+    fx,
+    ui::{Fonts, rgba, rounded, utf16},
+};
 use std::{
     cell::{Cell, RefCell},
     fs,
@@ -22,13 +25,28 @@ use windows::{
     core::{PCWSTR, w},
 };
 
-pub const WM_NOTES: u32 = WM_APP + 20; // tells the island to redraw
+pub const WM_NOTES: u32 = WM_APP + 20;
 const PAD: f32 = 16.0;
-const TOP: f32 = 110.0;
-const ROW: f32 = 31.0;
-const ROWS: usize = 4;
-const BACK: COLORREF = COLORREF(0x111111);
-const TEXT: COLORREF = COLORREF(0xEEEEEE);
+const GAP: f32 = 8.0;
+const TOP: f32 = 114.0;
+const CARD_H: f32 = 134.0;
+const COLS: usize = 3;
+const PER_PAGE: usize = 3;
+
+const ACCENT: u32 = 0xFFC4A3;
+const INK_DARK: u32 = 0x1E1B24;
+const INK_SOFT: u32 = 0x4A4354; // body text on paper
+const INK_MAIN: u32 = 0xFFF6FA;
+const INK_SUB: u32 = 0xC8C0D6;
+const CHIP_BG: u32 = 0x2B2635;
+const BLUSH: u32 = 0xF0708F;
+
+// Sticky paper: peach, butter, mint, lilac
+const PAPER: [u32; 4] = [0xFFC4A3, 0xFFE599, 0xB5F2D0, 0xD9C6FF];
+
+// Win32 COLORREF memakai format 0x00BBGGRR
+const BACK: COLORREF = COLORREF(0x241B1E); // #1E1B24
+const TEXT: COLORREF = COLORREF(0xFAF6FF); // #FFF6FA
 
 struct Note {
     id: u64,
@@ -37,14 +55,14 @@ struct Note {
 }
 
 thread_local! {
-    static NOTES: RefCell<Vec<Note>> = const { RefCell::new(Vec::new()) }; // pinned first, then newest
-    static SCROLL: Cell<usize> = const { Cell::new(0) };
+    static NOTES: RefCell<Vec<Note>> = const { RefCell::new(Vec::new()) };
+    static PAGE: Cell<usize> = const { Cell::new(0) };
     static NEXT: Cell<u64> = const { Cell::new(1) };
     static OWNER: Cell<isize> = const { Cell::new(0) };
     static EDITOR: Cell<isize> = const { Cell::new(0) };
     static EDIT: Cell<isize> = const { Cell::new(0) };
     static CURRENT: Cell<u64> = const { Cell::new(0) };
-    static PAINT: Cell<(isize, isize)> = const { Cell::new((0, 0)) }; // brush, font
+    static PAINT: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
 }
 
 fn handle(value: isize) -> HWND {
@@ -61,7 +79,6 @@ fn next_id() -> u64 {
     id
 }
 
-// One record per note: pin flag, then the text, separated by NUL
 fn persist(notes: &[Note]) {
     let Some(path) = file() else { return };
     if let Some(folder) = path.parent() {
@@ -76,7 +93,7 @@ fn persist(notes: &[Note]) {
 }
 
 fn sort(notes: &mut [Note]) {
-    notes.sort_by_key(|n| !n.pinned); // stable, keeps newest first
+    notes.sort_by_key(|n| !n.pinned);
 }
 
 fn redraw() {
@@ -87,11 +104,17 @@ fn redraw() {
 
 pub fn start(owner: HWND) {
     OWNER.set(owner.0 as isize);
-    let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else { return };
+    let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else {
+        return;
+    };
     let notes = data
         .split('\0')
         .filter(|r| r.len() > 1)
-        .map(|r| Note { id: next_id(), pinned: r.starts_with('1'), text: r[1..].to_string() })
+        .map(|r| Note {
+            id: next_id(),
+            pinned: r.starts_with('1'),
+            text: r[1..].to_string(),
+        })
         .collect();
     NOTES.set(notes);
 }
@@ -105,14 +128,15 @@ fn editor_text() -> String {
     }
 }
 
-// Writes the editor back into the list, only if something changed
 fn save() {
     if EDITOR.get() == 0 {
         return;
     }
     let (id, text) = (CURRENT.get(), editor_text());
     NOTES.with_borrow_mut(|notes| {
-        let Some(i) = notes.iter().position(|n| n.id == id) else { return };
+        let Some(i) = notes.iter().position(|n| n.id == id) else {
+            return;
+        };
         if notes[i].text == text {
             return;
         }
@@ -135,7 +159,6 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             WM_SETFOCUS => {
                 let _ = SetFocus(Some(handle(EDIT.get())));
             }
-            // dark text box
             WM_CTLCOLOREDIT => {
                 let dc = HDC(wp.0 as *mut _);
                 SetTextColor(dc, TEXT);
@@ -157,7 +180,6 @@ unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
     LRESULT(0)
 }
 
-// A real window with a Windows text box: the island itself never takes focus
 fn create_editor() -> windows::core::Result<()> {
     unsafe {
         let owner = handle(OWNER.get());
@@ -170,7 +192,7 @@ fn create_editor() -> windows::core::Result<()> {
             lpszClassName: w!("BelovynNote"),
             ..Default::default()
         };
-        RegisterClassW(&class); // fails harmlessly the second time
+        RegisterClassW(&class);
 
         let scale = GetDpiForWindow(owner) as f32 / 96.0;
         let px = |v: f32| (v * scale).round() as i32;
@@ -178,7 +200,7 @@ fn create_editor() -> windows::core::Result<()> {
         let editor = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             class.lpszClassName,
-            w!("Note"),
+            w!("Belovyn Note"),
             WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
             (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
             px(70.0),
@@ -232,10 +254,19 @@ fn create_editor() -> windows::core::Result<()> {
             Some(instance),
             None,
         )?;
-        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
-        // EC_LEFTMARGIN | EC_RIGHTMARGIN
-        let margin = px(10.0) as isize;
-        SendMessageW(edit, EM_SETMARGINS, Some(WPARAM(3)), Some(LPARAM(margin | (margin << 16))));
+        SendMessageW(
+            edit,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
+        let margin = px(12.0) as isize;
+        SendMessageW(
+            edit,
+            EM_SETMARGINS,
+            Some(WPARAM(3)),
+            Some(LPARAM(margin | (margin << 16))),
+        );
         EDITOR.set(editor.0 as isize);
         EDIT.set(edit.0 as isize);
     }
@@ -262,6 +293,83 @@ fn open(id: u64) {
     }
 }
 
+fn create_new_note() {
+    save();
+    let id = next_id();
+    NOTES.with_borrow_mut(|notes| {
+        notes.retain(|n| !n.text.trim().is_empty());
+        notes.insert(
+            0,
+            Note {
+                id,
+                pinned: false,
+                text: String::new(),
+            },
+        );
+        sort(notes);
+    });
+    PAGE.set(0);
+    open(id);
+}
+
+fn wrap_lines(raw: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    for word in raw.split_whitespace() {
+        let fits = lines
+            .last()
+            .is_some_and(|l| l.chars().count() + word.chars().count() < max_chars);
+
+        if !fits && lines.len() < max_lines {
+            lines.push(word.chars().take(max_chars).collect());
+        } else if let Some(line) = lines.last_mut() {
+            if !fits {
+                line.push('\u{2026}');
+                break;
+            }
+            line.push(' ');
+            line.push_str(word);
+        }
+    }
+    lines
+}
+
+fn card_rect(vis: usize, width: f32, has_scroll: bool) -> (f32, f32, f32, f32) {
+    let right_margin = if has_scroll { PAD + 10.0 } else { PAD };
+    let total_w = width - PAD - right_margin;
+    let cw = (total_w - GAP * (COLS as f32 - 1.0)) / COLS as f32;
+    let cx = PAD + (cw + GAP) * vis as f32;
+    (cx, TOP, cw, CARD_H)
+}
+
+/// A tiny face: asleep on normal notes, wide awake on pinned ones.
+fn buddy(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    x: f32,
+    y: f32,
+    awake: bool,
+    alpha: f32,
+) {
+    let dot = |dx: f32, dy: f32, w: f32, h: f32, color: u32, a: f32| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.FillRoundedRectangle(&rounded(x + dx, y + dy, w, h, w.min(h) / 2.0), brush);
+    };
+
+    dot(0.0, 0.0, 30.0, 20.0, 0xFFFFFF, 0.75); // face
+    if awake {
+        dot(7.0, 5.0, 4.0, 6.0, INK_DARK, 1.0);
+        dot(19.0, 5.0, 4.0, 6.0, INK_DARK, 1.0);
+        dot(8.0, 6.0, 2.0, 2.0, 0xFFFFFF, 1.0); // sparkle
+        dot(20.0, 6.0, 2.0, 2.0, 0xFFFFFF, 1.0);
+    } else {
+        dot(6.0, 8.0, 6.0, 2.0, INK_DARK, 0.85);
+        dot(18.0, 8.0, 6.0, 2.0, INK_DARK, 0.85);
+    }
+    dot(3.0, 12.0, 5.0, 3.0, BLUSH, 0.7);
+    dot(22.0, 12.0, 5.0, 3.0, BLUSH, 0.7);
+    dot(13.0, 13.0, 4.0, 2.0, INK_DARK, 0.8); // mouth
+}
+
 pub fn draw(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -269,95 +377,276 @@ pub fn draw(
     width: f32,
     alpha: f32,
 ) {
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| unsafe {
-        let [left, top, right, bottom] = rect;
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, r: [f32; 4]| unsafe {
         brush.SetColor(&rgba(color, alpha));
         target.DrawText(
             &utf16(s),
             format,
-            &D2D_RECT_F { left, top, right, bottom },
+            &D2D_RECT_F {
+                left: r[0],
+                top: r[1],
+                right: r[2],
+                bottom: r[3],
+            },
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
+    let fill = |r: [f32; 4], radius: f32, color: u32, a: f32| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.FillRoundedRectangle(&rounded(r[0], r[1], r[2], r[3], radius), brush);
+    };
+
     let right = width - PAD;
-    text("‹ Back", &fonts.date, 0x8bdfff, [PAD, 90.0, 90.0, 106.0]);
-    text("+ New", &fonts.date, 0x8bdfff, [right - 46.0, 90.0, right, 106.0]);
+
+    let back = fx::zone([PAD, 88.0, 62.0, 20.0]);
+    let [x, y, w, h] = back.rect;
+    fill(back.rect, 10.0, CHIP_BG, 1.0);
+    back.glow(target, brush, 10.0, alpha);
+    text(
+        "\u{2039} Back",
+        &fonts.mini_label,
+        INK_MAIN,
+        [x, y, x + w, y + h],
+    );
+    text(
+        "Notes",
+        &fonts.tile_title,
+        INK_MAIN,
+        [PAD + 72.0, 88.0, PAD + 124.0, 108.0],
+    );
+
+    let new = fx::zone([right - 66.0, 88.0, 66.0, 20.0]);
+    let [x, y, w, h] = new.rect;
+    fill(new.rect, 10.0, ACCENT, 1.0);
+    new.glow(target, brush, 10.0, alpha);
+    // Dark badge with a hand-drawn plus, so no font metrics can skew it
+    fill([x + 3.0, y + 3.0, 14.0, 14.0], 7.0, INK_DARK, 1.0);
+    fill([x + 6.5, y + 9.25, 7.0, 1.5], 0.75, ACCENT, 1.0);
+    fill([x + 9.25, y + 6.5, 1.5, 7.0], 0.75, ACCENT, 1.0);
+    text(
+        "New",
+        &fonts.mini_label,
+        INK_DARK,
+        [x + 17.0, y, x + w - 3.0, y + h],
+    );
 
     NOTES.with_borrow(|notes| {
-        let visible = notes.iter().filter(|n| !n.text.trim().is_empty());
-        if visible.clone().next().is_none() {
-            text("No notes yet", &fonts.date, 0x888888, [PAD, 140.0, right, 180.0]);
+        let visible: Vec<&Note> = notes.iter().filter(|n| !n.text.trim().is_empty()).collect();
+
+        if visible.is_empty() {
+            fill([PAD, TOP, right - PAD, CARD_H], 16.0, ACCENT, 0.10);
+            let middle = (PAD + right) / 2.0;
+            buddy(target, brush, middle - 15.0, TOP + 32.0, false, alpha);
+            text(
+                "No notes yet",
+                &fonts.body,
+                INK_MAIN,
+                [PAD, TOP + 62.0, right, TOP + 84.0],
+            );
+            text(
+                "Click here or + New to write one",
+                &fonts.mini_label,
+                INK_SUB,
+                [PAD, TOP + 88.0, right, TOP + 108.0],
+            );
+            return;
         }
-        for (row, note) in visible.skip(SCROLL.get()).take(ROWS).enumerate() {
-            let y = TOP + ROW * row as f32;
-            unsafe {
-                brush.SetColor(&rgba(0xffffff, 0.05 * alpha));
-                target.FillRoundedRectangle(&rounded(PAD, y, right - PAD, ROW - 3.0, 8.0), brush);
+
+        fill([PAD + 116.0, 89.0, 26.0, 18.0], 9.0, CHIP_BG, 1.0);
+        text(
+            &visible.len().to_string(),
+            &fonts.mini_label,
+            ACCENT,
+            [PAD + 116.0, 89.0, PAD + 142.0, 107.0],
+        );
+
+        let has_scroll = visible.len() > PER_PAGE;
+        let start = PAGE.get() * COLS;
+
+        for (vis, note) in visible.iter().skip(start).take(PER_PAGE).enumerate() {
+            let (cx, cy, cw, ch) = card_rect(vis, width, has_scroll);
+            let card = fx::zone([cx, cy, cw, ch]);
+            let [x, y, w, h] = card.rect;
+
+            // Color follows the note, so it stays when the order changes
+            fill(card.rect, 16.0, PAPER[note.id as usize % PAPER.len()], 1.0);
+            card.glow(target, brush, 16.0, alpha);
+
+            // Pin (left) and delete (right)
+            let pin = fx::zone([cx + 8.0, cy + 7.0, 22.0, 20.0]);
+            let [px, py, pw, ph] = pin.rect;
+            let (pin_bg, pin_a, pin_ink) = if note.pinned {
+                (INK_DARK, 1.0, INK_MAIN)
+            } else {
+                (INK_DARK, 0.10, INK_DARK)
+            };
+            fill(pin.rect, 7.0, pin_bg, pin_a);
+            text(
+                "\u{E718}",
+                &fonts.icon_centered,
+                pin_ink,
+                [px, py, px + pw, py + ph],
+            );
+            pin.glow(target, brush, 7.0, alpha);
+
+            let delete = fx::zone([cx + cw - 30.0, cy + 7.0, 22.0, 20.0]);
+            let [dx, dy, dw, dh] = delete.rect;
+            fill(delete.rect, 7.0, INK_DARK, 0.10);
+            text(
+                "\u{E74D}",
+                &fonts.icon_centered,
+                INK_DARK,
+                [dx, dy, dx + dw, dy + dh],
+            );
+            delete.glow(target, brush, 7.0, alpha);
+
+            let trimmed = note.text.trim();
+            let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
+            let mut title: String = first.trim().chars().take(20).collect();
+            let long_title = first.trim().chars().count() > 20;
+            if long_title {
+                title.push('\u{2026}');
             }
-            let pin = if note.pinned { 0x8bdfff } else { 0x555555 };
-            text("\u{E718}", &fonts.icon, pin, [PAD + 8.0, y + 4.0, PAD + 24.0, y + 24.0]);
-            // the first line is the title
-            let title = note.text.trim().lines().next().unwrap_or_default();
-            let title: String = title.chars().take(100).collect();
-            text(&title, &fonts.date, 0xdddddd, [PAD + 30.0, y + 6.0, right - 30.0, y + 22.0]);
-            text("\u{E711}", &fonts.icon, 0x777777, [right - 22.0, y + 4.0, right - 8.0, y + 24.0]);
+            text(
+                &title,
+                &fonts.tile_title,
+                INK_DARK,
+                [x + 12.0, y + 34.0, x + w - 10.0, y + 52.0],
+            );
+
+            let body = if rest.trim().is_empty() && long_title {
+                first
+            } else {
+                rest
+            };
+            for (i, line) in wrap_lines(body, 23, 3).iter().enumerate() {
+                let top = y + 55.0 + 15.0 * i as f32;
+                text(
+                    line,
+                    &fonts.tile_sub,
+                    INK_SOFT,
+                    [x + 12.0, top, x + w - 10.0, top + 15.0],
+                );
+            }
+
+            let words = trimmed.split_whitespace().count();
+            let meta = match words {
+                1 => "1 word".to_string(),
+                n => format!("{n} words"),
+            };
+            text(
+                &meta,
+                &fonts.tile_sub,
+                INK_SOFT,
+                [x + 12.0, y + h - 24.0, x + w - 48.0, y + h - 8.0],
+            );
+            buddy(
+                target,
+                brush,
+                x + w - 40.0,
+                y + h - 28.0,
+                note.pinned,
+                alpha,
+            );
+        }
+
+        if has_scroll {
+            let pages = visible.len().div_ceil(COLS);
+            let thumb_h = (CARD_H / pages as f32).max(26.0);
+            let progress = PAGE.get() as f32 / (pages - 1).max(1) as f32;
+            fill([right - 4.0, TOP, 4.0, CARD_H], 2.0, CHIP_BG, 1.0);
+            fill(
+                [
+                    right - 4.0,
+                    TOP + (CARD_H - thumb_h) * progress,
+                    4.0,
+                    thumb_h,
+                ],
+                2.0,
+                ACCENT,
+                1.0,
+            );
         }
     });
 }
 
-// ids of the notes that are listed, in order
 fn listed() -> Vec<u64> {
-    NOTES.with_borrow(|n| n.iter().filter(|n| !n.text.trim().is_empty()).map(|n| n.id).collect())
+    NOTES.with_borrow(|n| {
+        n.iter()
+            .filter(|n| !n.text.trim().is_empty())
+            .map(|n| n.id)
+            .collect()
+    })
 }
 
 pub fn click(x: f32, y: f32, width: f32) {
     let right = width - PAD;
-    if (86.0..108.0).contains(&y) && x >= right - 52.0 {
-        save();
-        let id = next_id();
-        NOTES.with_borrow_mut(|notes| {
-            notes.retain(|n| !n.text.trim().is_empty());
-            notes.insert(0, Note { id, pinned: false, text: String::new() });
-            sort(notes);
-        });
-        SCROLL.set(0);
-        open(id);
+
+    if (86.0..108.0).contains(&y) && x >= right - 68.0 {
+        create_new_note();
         return;
     }
-    if y < TOP || !(PAD..=right).contains(&x) {
-        return;
-    }
-    let row = ((y - TOP) / ROW) as usize;
-    let Some(&id) = listed().get(SCROLL.get() + row).filter(|_| row < ROWS) else { return };
-    if x >= right - 30.0 {
-        if EDITOR.get() != 0 && CURRENT.get() == id {
-            CURRENT.set(0); // so closing doesn't bring it back
-            unsafe {
-                let _ = DestroyWindow(handle(EDITOR.get()));
-            }
+
+    let ids = listed();
+    if ids.is_empty() {
+        if (TOP..=TOP + CARD_H).contains(&y) && (PAD..=right).contains(&x) {
+            create_new_note();
         }
-        NOTES.with_borrow_mut(|notes| {
-            notes.retain(|n| n.id != id);
-            persist(notes);
-        });
-        scroll(false);
-    } else if x < PAD + 28.0 {
-        NOTES.with_borrow_mut(|notes| {
-            if let Some(note) = notes.iter_mut().find(|n| n.id == id) {
-                note.pinned = !note.pinned;
+        return;
+    }
+
+    let has_scroll = ids.len() > PER_PAGE;
+    let start = PAGE.get() * COLS;
+
+    for vis in 0..PER_PAGE {
+        let Some(&id) = ids.get(start + vis) else {
+            break;
+        };
+        let (cx, cy, cw, ch) = card_rect(vis, width, has_scroll);
+        if !(cx..=cx + cw).contains(&x) || !(cy..=cy + ch).contains(&y) {
+            continue;
+        }
+        let in_buttons = (cy + 7.0..=cy + 27.0).contains(&y);
+
+        if in_buttons && (cx + 8.0..=cx + 30.0).contains(&x) {
+            NOTES.with_borrow_mut(|notes| {
+                if let Some(note) = notes.iter_mut().find(|n| n.id == id) {
+                    note.pinned = !note.pinned;
+                }
+                sort(notes);
+                persist(notes);
+            });
+            return;
+        }
+
+        if in_buttons && (cx + cw - 30.0..=cx + cw - 8.0).contains(&x) {
+            if EDITOR.get() != 0 && CURRENT.get() == id {
+                CURRENT.set(0);
+                unsafe {
+                    let _ = DestroyWindow(handle(EDITOR.get()));
+                }
             }
-            sort(notes);
-            persist(notes);
-        });
-    } else {
+            NOTES.with_borrow_mut(|notes| {
+                notes.retain(|n| n.id != id);
+                persist(notes);
+            });
+            scroll(false);
+            return;
+        }
+
         open(id);
+        return;
     }
 }
 
 pub fn scroll(down: bool) {
-    let last = listed().len().saturating_sub(ROWS);
-    let next = if down { SCROLL.get() + 1 } else { SCROLL.get().saturating_sub(1) };
-    SCROLL.set(next.min(last));
+    let last_page = listed().len().div_ceil(COLS).saturating_sub(1);
+    let next = if down {
+        PAGE.get() + 1
+    } else {
+        PAGE.get().saturating_sub(1)
+    };
+    PAGE.set(next.min(last_page));
 }

@@ -135,6 +135,8 @@ pub fn draw(
         [PAD + 82.0, 98.0, right, 118.0],
     );
 
+    // asked before `with`, which keeps the lyrics locked
+    let sung = lyrics::sung(track);
     let found = lyrics::with(track, |lines, current| {
         let wanted = browsed().or(current).unwrap_or(0) as f32;
         if FRESH.replace(false) {
@@ -168,7 +170,7 @@ pub fn draw(
             if current == Some(i) {
                 unsafe { brush.SetColor(&rgba(tint, alpha)) };
                 let place = (left, rect[1], ROW);
-                fx::wave_text(target, brush, &fonts.time, line, place, false, energy);
+                fx::wave_text(target, brush, &fonts.time, line, place, false, sung, energy);
             } else {
                 // further away is fainter
                 let fade = (0.75 - 0.22 * offset.abs()).max(0.2);

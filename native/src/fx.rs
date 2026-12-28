@@ -10,7 +10,7 @@ use windows::Win32::{
     Graphics::{Direct2D::*, DirectWrite::*},
     UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
 };
-use windows_numerics::Vector2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 pub const ALIVE: usize = 10; // timer id for the wave
 const FADE_MS: f32 = 140.0;
@@ -76,12 +76,10 @@ pub fn zone(rect: [f32; 4]) -> Hot {
         }
         _ => 0.0,
     };
-    let grow = if amount == 0.0 {
-        0.0
-    } else if DOWN.get() {
+    let grow = if amount > 0.0 && DOWN.get() {
         -1.5
     } else {
-        amount
+        0.0
     };
     let [x, y, w, h] = rect;
     Hot {
@@ -184,7 +182,8 @@ pub fn keep_alive(hwnd: HWND, on: bool) {
     }
 }
 
-// Text whose letters ride a wave. x is the left edge, or the middle if centered.
+// The highlighted lyric: a swell rolls through the letters as they are sung.
+// x is the left edge, or the middle if centered. sung goes from 0 to 1.
 #[allow(clippy::too_many_arguments)]
 pub fn wave_text(
     target: &ID2D1RenderTarget,
@@ -193,8 +192,13 @@ pub fn wave_text(
     line: &str,
     (x, top, height): (f32, f32, f32),
     centered: bool,
+    sung: f32,
     energy: f32,
 ) {
+    const SWELL: f32 = 0.14; // biggest letter is 14% larger
+    const SPREAD: f32 = 3.0; // wider = gentler slope between letters
+    const UNSUNG: f32 = 0.55; // how faint the letters still to come are
+
     let Ok(factory) =
         (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) })
     else {
@@ -216,34 +220,92 @@ pub fn wave_text(
     if unsafe { whole.GetMetrics(&mut size) }.is_err() {
         return;
     }
-    let start = if centered { x - size.width / 2.0 } else { x };
-    // Arabic, Hindi, Thai and friends join their letters, so they stay whole
-    let split = line.chars().all(|c| c < '\u{590}' || c >= '\u{2E80}');
-    let draw = |part: &[u16], left: f32, lift: f32| {
-        if let Some(piece) = layout(part) {
-            let origin = Vector2 {
-                X: left,
-                Y: top + lift,
-            };
-            unsafe {
-                target.DrawTextLayout(origin, &piece, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-            }
-        }
+    let total = size.widthIncludingTrailingWhitespace;
+    // without snapping to pixels, growing letters don't jitter
+    let draw = |piece: &IDWriteTextLayout, left: f32, lift: f32| unsafe {
+        let origin = Vector2 {
+            X: left,
+            Y: top + lift,
+        };
+        target.DrawTextLayout(origin, piece, brush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     };
-    if !split || energy == 0.0 {
-        draw(&wide, start, 0.0);
+
+    // Arabic, Hindi, Thai and friends join their letters, so they stay whole
+    if !line.chars().all(|c| c < '\u{590}' || c >= '\u{2E80}') {
+        draw(&whole, if centered { x - total / 2.0 } else { x }, 0.0);
         return;
     }
-    let mut at = 0;
-    for (i, c) in line.chars().enumerate() {
-        let len = c.len_utf16();
+
+    // where a letter starts in the normal, resting line
+    let start_of = |at: usize| {
         let (mut px, mut py) = (0.0, 0.0);
         let mut hit = DWRITE_HIT_TEST_METRICS::default();
         unsafe {
             let _ = whole.HitTestTextPosition(at as u32, false, &mut px, &mut py, &mut hit);
         }
-        let lift = (seconds() * 7.0 - i as f32 * 0.55).sin() * 2.2 * energy;
-        draw(&wide[at..at + len], start + px, lift);
-        at += len;
+        px
+    };
+
+    // the crest starts just before the first letter and leaves after the last
+    let count = line.chars().count() as f32;
+    let head = sung * (count + SPREAD * 4.0) - SPREAD * 2.0;
+
+    // (range, normal width, how close to the crest) of every letter
+    let mut letters = Vec::new();
+    let mut at = 0;
+    for (i, c) in line.chars().enumerate() {
+        let end = at + c.len_utf16();
+        let next = if end == wide.len() {
+            total
+        } else {
+            start_of(end)
+        };
+        let near = (-((i as f32 - head) / SPREAD).powi(2)).exp();
+        letters.push((at..end, next - start_of(at), near));
+        at = end;
+    }
+
+    // neighbours make room, so big letters never overlap
+    let grown: f32 = letters
+        .iter()
+        .map(|(_, width, near)| width * (1.0 + SWELL * energy * near))
+        .sum();
+    let mut left = if centered { x - grown / 2.0 } else { x };
+    let baseline = top + height * 0.65;
+
+    for (i, (range, width, near)) in letters.into_iter().enumerate() {
+        let scale = 1.0 + SWELL * energy * near;
+        let middle = left + width * scale / 2.0;
+        left += width * scale;
+        let Some(piece) = layout(&wide[range]) else {
+            continue;
+        };
+        let lit = (head - i as f32 + 0.5).clamp(0.0, 1.0);
+        let start = middle - width / 2.0;
+        unsafe {
+            // scale the letter around its own feet
+            target.SetTransform(&Matrix3x2 {
+                M11: scale,
+                M12: 0.0,
+                M21: 0.0,
+                M22: scale,
+                M31: middle * (1.0 - scale),
+                M32: baseline * (1.0 - scale),
+            });
+            // soft glow around the letters on the crest
+            let glow = near * energy * 0.07;
+            if glow > 0.02 {
+                brush.SetOpacity(glow);
+                for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
+                    draw(&piece, start + dx, dy);
+                }
+            }
+            brush.SetOpacity(UNSUNG + (1.0 - UNSUNG) * lit);
+        }
+        draw(&piece, start, 0.0);
+    }
+    unsafe {
+        brush.SetOpacity(1.0);
+        target.SetTransform(&Matrix3x2::identity());
     }
 }

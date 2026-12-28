@@ -222,6 +222,7 @@ pub fn draw(
                 &line,
                 (middle, 219.0, 21.0),
                 true,
+                crate::lyrics::sung(track),
                 energy,
             );
 
