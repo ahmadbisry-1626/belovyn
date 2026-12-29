@@ -11,7 +11,6 @@ use std::{
 use windows::{
     Data::Json::JsonObject,
     Foundation::Uri,
-    Web::Http::HttpClient,
     Win32::{
         Foundation::*,
         Graphics::{
@@ -72,6 +71,7 @@ struct State {
     fetched: Option<Instant>,
     busy: bool,
     failed: bool,
+    locating: bool,
     results: Option<Vec<Place>>, // city search matches waiting for a click
 }
 
@@ -82,6 +82,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     fetched: None,
     busy: false,
     failed: false,
+    locating: false,
     results: None,
 });
 
@@ -127,18 +128,80 @@ fn choose(place: Place) {
     (state.data, state.fetched, state.results) = (None, None, None);
 }
 
+// Rough city from the IP address, never saved so it stays up to date
+fn locate() -> Result<Place> {
+    let json = get("https://ipwho.is/")?;
+    if !json.GetNamedBoolean(h!("success"))? {
+        return Err(windows::core::Error::new(E_FAIL, "location lookup failed"));
+    }
+    Ok(Place {
+        name: json.GetNamedString(h!("city"))?.to_string(),
+        region: String::new(),
+        lat: json.GetNamedNumber(h!("latitude"))?,
+        lon: json.GetNamedNumber(h!("longitude"))?,
+    })
+}
+
+fn detect() {
+    {
+        let mut state = state();
+        if state.locating {
+            return;
+        }
+        state.locating = true;
+    }
+    background(|| {
+        let result = locate();
+        let mut state = state();
+        state.locating = false;
+        match result {
+            // don't override a city picked while we were waiting
+            Ok(place) if state.place.is_none() => state.place = Some(place),
+            Ok(_) => {}
+            Err(e) => eprintln!("auto detect failed: {e:?}"),
+        }
+    });
+}
+
+// Forgets the manual city and detects again
+fn use_auto() {
+    if let Some(key) = registry() {
+        for name in ["City", "Lat", "Lon"] {
+            let _ = key.delete_value(name);
+        }
+    }
+    {
+        let mut state = state();
+        (state.place, state.data, state.fetched, state.results) = (None, None, None, None);
+    }
+    detect();
+}
+
 pub fn start(owner: HWND) {
     OWNER.set(owner.0 as isize);
 }
 
 fn get(url: &str) -> Result<JsonObject> {
-    let client = HttpClient::new()?;
-    client
-        .DefaultRequestHeaders()?
-        .UserAgent()?
-        .TryParseAdd(h!("Belovyn/0.2"))?;
-    let uri = Uri::CreateUri(&HSTRING::from(url))?;
-    JsonObject::Parse(&client.GetStringAsync(&uri)?.get()?)
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .into();
+
+    let body = agent
+        .get(url)
+        .header("User-Agent", "Belovyn/0.2")
+        .call()
+        .and_then(|mut response| response.body_mut().read_to_string())
+        .map_err(|e| windows::core::Error::new(E_FAIL, e.to_string()))?;
+
+    JsonObject::Parse(&HSTRING::from(body))
 }
 
 // Network work runs on its own thread, then pokes the island to redraw
@@ -231,12 +294,20 @@ fn forecast(place: &Place) -> Result<Data> {
 
 // Only called while the tab is visible, so nothing updates in the background
 fn refresh() {
-    let place = {
+    let auto = {
         let mut state = state();
-        if !state.loaded {
+        let first = !state.loaded;
+        if first {
             state.loaded = true;
             state.place = saved_place();
         }
+        first && state.place.is_none()
+    };
+    if auto {
+        detect();
+    }
+    let place = {
+        let mut state = state();
         let fresh = state.fetched.is_some_and(|at| at.elapsed() < STALE);
         match &state.place {
             Some(place) if !state.busy && !fresh => {
@@ -261,8 +332,9 @@ fn refresh() {
         }
         state.fetched = Some(Instant::now());
         state.failed = result.is_err();
-        if let Ok(data) = result {
-            state.data = Some(data);
+        match result {
+            Ok(data) => state.data = Some(data),
+            Err(e) => eprintln!("weather failed: {e:?}"),
         }
     });
 }
@@ -321,7 +393,9 @@ unsafe extern "system" fn input_proc(
                 let mut buffer = [0u16; 100];
                 let length = GetWindowTextW(edit, &mut buffer) as usize;
                 let query = String::from_utf16_lossy(&buffer[..length]);
-                if !query.trim().is_empty() {
+                if query.trim().is_empty() {
+                    use_auto();
+                } else {
                     find(query.trim().to_string());
                 }
             }
@@ -497,12 +571,12 @@ pub fn draw(
     }
 
     let Some(place) = &state.place else {
-        text(
-            "Click to set your city",
-            &fonts.body,
-            0x8bdfff,
-            [PAD, 140.0, right, 170.0],
-        );
+        let message = if state.locating {
+            "Finding your city..."
+        } else {
+            "Click to set your city"
+        };
+        text(message, &fonts.body, 0x8bdfff, [PAD, 140.0, right, 170.0]);
         return;
     };
     let side = RIGHT_COLUMN - 10.0;

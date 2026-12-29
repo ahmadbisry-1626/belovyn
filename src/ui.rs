@@ -9,7 +9,7 @@ use windows::{
     core::{PCWSTR, Result, w},
 };
 
-static FREDOKA: &[u8] = include_bytes!("../assets/Fredoka.ttf");
+static FREDOKA: &[u8] = include_bytes!("../assets/Baloo2.ttf");
 
 // label, icon glyph from Segoe MDL2 Assets
 const TABS: [(&str, &str); 6] = [
@@ -89,8 +89,8 @@ impl Fonts {
                     Ok(format)
                 };
 
-            let tab = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0)?;
-            let body = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
+            let tab = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.0)?;
+            let body = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
             body.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
             let icon_centered = format(
@@ -101,11 +101,11 @@ impl Fonts {
             )?;
             icon_centered.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
-            let tile_title = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5)?;
-            let tile_sub = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 9.5)?;
+            let tile_title = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 11.5)?;
+            let tile_sub = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 9.5)?;
 
-            let hero = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_BOLD, 26.0)?;
-            let mini_label = format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_MEDIUM, 9.5)?;
+            let hero = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_BOLD, 26.0)?;
+            let mini_label = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_MEDIUM, 9.5)?;
             mini_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
             let mut widths = [0.0; 6];
@@ -117,8 +117,8 @@ impl Fonts {
             }
 
             Ok(Self {
-                time: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
-                date: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 10.5)?,
+                time: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
+                date: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 10.5)?,
                 icon: format(
                     w!("Segoe MDL2 Assets"),
                     false,
@@ -126,7 +126,7 @@ impl Fonts {
                     ICON_W,
                 )?,
                 icon_centered,
-                label: format(w!("Fredoka"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
+                label: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
                 tab,
                 body,
                 tile_title,

@@ -4,6 +4,7 @@ version = "0.2.0"
 edition = "2024"
 
 [dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 sysinfo = "0.35"
 winreg = "0.55"
 windows-numerics = "0.2"

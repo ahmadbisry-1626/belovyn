@@ -324,7 +324,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 shelf::click(lp, app.canvas.scale(), draw::width(app.open.value));
                 app.render(hwnd);
             } else if app.tab == 4 && app.open.value >= 0.9 {
-                calendar::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                calendar::click(hwnd, lp, app.canvas.scale(), draw::width(app.open.value));
                 app.render(hwnd);
             } else if app.tab == 5 && app.open.value >= 0.9 {
                 weather::click(lp, app.canvas.scale(), draw::width(app.open.value));
@@ -345,9 +345,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         // song changed, or the next lyric line is due
-        media::WM_MEDIA | notifs::WM_NOTIF | notes::WM_NOTES | weather::WM_WEATHER => {
-            with_app(|app| app.render(hwnd))
-        }
+        media::WM_MEDIA
+        | notifs::WM_NOTIF
+        | notes::WM_NOTES
+        | weather::WM_WEATHER
+        | calendar::WM_NOTE => with_app(|app| app.render(hwnd)),
         WM_MOUSEWHEEL => with_app(|app| {
             if app.open.value >= 0.9 {
                 let down = ((wp.0 >> 16) as i16) < 0;
