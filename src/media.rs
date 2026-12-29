@@ -1,6 +1,7 @@
 use std::{
     sync::{
         Mutex, MutexGuard, OnceLock,
+        atomic::{AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
     thread,
@@ -36,6 +37,7 @@ pub struct Track {
     position_ms: u64,
     read_at: Instant,
     pub art: Option<Vec<u8>>, // premultiplied BGRA, ART x ART
+    pub art_id: u64,          // 0 = no art, changes only when a new cover is decoded
     pub tint: u32,            // accent color picked from the cover
 }
 
@@ -67,6 +69,7 @@ enum Msg {
 
 static NOW: Mutex<Option<Track>> = Mutex::new(None);
 static SENDER: OnceLock<Sender<Msg>> = OnceLock::new();
+static ART_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn now() -> MutexGuard<'static, Option<Track>> {
     NOW.lock().unwrap_or_else(|e| e.into_inner())
@@ -116,6 +119,7 @@ fn read(session: &Session) -> Option<Track> {
         position_ms: (position.max(0) / 10_000) as u64,
         read_at: Instant::now(),
         art: None,
+        art_id: 0,
         tint: DEFAULT_TINT,
     })
 }
@@ -245,12 +249,17 @@ pub fn start(hwnd: HWND) {
 
             let mut track = binding.as_ref().and_then(|b| read(&b.session));
             if let (Some(track), Some(b)) = (&mut track, &binding) {
-                // reuse the cover for the same song (the lock ends on this line)
                 let cached = now()
                     .as_ref()
                     .filter(|old| old.title == track.title && old.artist == track.artist)
-                    .and_then(|old| old.art.clone());
-                track.art = cached.or_else(|| read_art(&b.session).ok());
+                    .map(|old| (old.art.clone(), old.art_id));
+                if let Some((Some(art), id)) = cached {
+                    track.art = Some(art);
+                    track.art_id = id;
+                } else if let Ok(art) = read_art(&b.session) {
+                    track.art_id = ART_ID.fetch_add(1, Ordering::Relaxed);
+                    track.art = Some(art);
+                }
                 track.tint = track.art.as_deref().map_or(DEFAULT_TINT, tint);
             }
             *now() = track;
