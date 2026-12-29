@@ -280,6 +280,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         with_app(|app| app.render(hwnd));
     }
     match msg {
+        WM_TIMER if wp.0 == weather::CARET_TIMER => with_app(|app| {
+            if weather::caret_blink() {
+                app.render(hwnd);
+            }
+        }),
+        WM_KEYDOWN => with_app(|app| {
+            if app.tab == 5 && app.typing(hwnd) && weather::keydown(wp.0 as u32) {
+                app.render(hwnd);
+            }
+        }),
         WM_SETCURSOR => {
             fx::set_cursor();
             return LRESULT(1);

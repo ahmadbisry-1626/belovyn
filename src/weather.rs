@@ -22,9 +22,14 @@ use windows::{
             DirectWrite::*,
         },
         System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
-        UI::WindowsAndMessaging::*,
+        UI::{
+            Input::KeyboardAndMouse::{
+                GetKeyState, VK_CONTROL, VK_DELETE, VK_END, VK_HOME, VK_LEFT, VK_RIGHT, VK_SHIFT,
+            },
+            WindowsAndMessaging::*,
+        },
     },
-    core::{HSTRING, Result, h},
+    core::{BOOL, HSTRING, Result, h},
 };
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
@@ -160,14 +165,21 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
 
+pub const CARET_TIMER: usize = 42;
+const CARET_MS: u32 = 530;
+
 thread_local! {
     static OWNER: Cell<isize> = const { Cell::new(0) };
     static EDITING: Cell<bool> = const { Cell::new(false) };
     static QUERY: RefCell<String> = const { RefCell::new(String::new()) };
     static QUERY_UTF16: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    static QUERY_CARET: Cell<f32> = const { Cell::new(-1.0) }; // < 0 means stale
-    static CACHED: RefCell<Option<CachedView>> = const { RefCell::new(None) };
+    static CARET: Cell<usize> = const { Cell::new(0) };     // char index
+    static ANCHOR: Cell<usize> = const { Cell::new(0) };    // selection anchor
+    static CARET_ON: Cell<bool> = const { Cell::new(true) };
+    static INPUT_LAYOUT: RefCell<Option<(String, f32, IDWriteTextLayout)>> =
+        const { RefCell::new(None) };
     static BIG_ICON: RefCell<Option<IDWriteTextFormat>> = const { RefCell::new(None) };
+    static CACHED: RefCell<Option<CachedView>> = const { RefCell::new(None) };
 }
 
 fn bump() {
@@ -232,6 +244,67 @@ pub fn editing() -> bool {
     EDITING.get()
 }
 
+pub fn caret_blink() -> bool {
+    if !EDITING.get() {
+        return false;
+    }
+    CARET_ON.set(!CARET_ON.get());
+    true
+}
+
+fn reset_blink() {
+    CARET_ON.set(true);
+    let owner = OWNER.get();
+    if owner != 0 {
+        unsafe {
+            SetTimer(Some(HWND(owner as *mut _)), CARET_TIMER, CARET_MS, None);
+        }
+    }
+}
+
+fn stop_blink() {
+    let owner = OWNER.get();
+    if owner != 0 {
+        unsafe {
+            let _ = KillTimer(Some(HWND(owner as *mut _)), CARET_TIMER);
+        }
+    }
+}
+
+fn byte_pos(s: &str, char_idx: usize) -> usize {
+    s.char_indices().nth(char_idx).map_or(s.len(), |(i, _)| i)
+}
+
+fn utf16_pos(s: &str, char_idx: usize) -> u32 {
+    s.chars().take(char_idx).map(char::len_utf16).sum::<usize>() as u32
+}
+
+fn selection(len: usize) -> (usize, usize) {
+    let a = ANCHOR.get().min(len);
+    let b = CARET.get().min(len);
+    (a.min(b), a.max(b))
+}
+
+fn delete_selection(q: &mut String) -> bool {
+    let len = q.chars().count();
+    let (a, b) = selection(len);
+    if a == b {
+        return false;
+    }
+    q.replace_range(byte_pos(q, a)..byte_pos(q, b), "");
+    CARET.set(a);
+    ANCHOR.set(a);
+    true
+}
+
+fn clear_results_if_any() {
+    let mut s = state();
+    if s.results.take().is_some() {
+        drop(s);
+        bump();
+    }
+}
+
 fn sync_query_utf16() {
     QUERY.with_borrow(|q| {
         QUERY_UTF16.with_borrow_mut(|buf| {
@@ -239,26 +312,35 @@ fn sync_query_utf16() {
             buf.extend(q.encode_utf16());
         });
     });
-    QUERY_CARET.set(-1.0);
+    INPUT_LAYOUT.set(None);
 }
 
 fn open_search() {
     QUERY.with_borrow_mut(String::clear);
+    CARET.set(0);
+    ANCHOR.set(0);
     sync_query_utf16();
     EDITING.set(true);
     state().searching = false;
+    reset_blink();
     bump();
 }
 
 fn close_search() {
     EDITING.set(false);
+    stop_blink();
     QUERY.with_borrow_mut(String::clear);
+    CARET.set(0);
+    ANCHOR.set(0);
     sync_query_utf16();
 }
 
 pub fn finish() {
     if EDITING.replace(false) {
+        stop_blink();
         QUERY.with_borrow_mut(String::clear);
+        CARET.set(0);
+        ANCHOR.set(0);
         sync_query_utf16();
         let mut s = state();
         s.results = None;
@@ -268,11 +350,120 @@ pub fn finish() {
     }
 }
 
+fn word_left(q: &str, pos: usize) -> usize {
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = pos.min(chars.len());
+    while i > 0 && chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    while i > 0 && !chars[i - 1].is_whitespace() {
+        i -= 1;
+    }
+    i
+}
+
+fn word_right(q: &str, pos: usize) -> usize {
+    let chars: Vec<char> = q.chars().collect();
+    let mut i = pos.min(chars.len());
+    while i < chars.len() && !chars[i].is_whitespace() {
+        i += 1;
+    }
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+pub fn keydown(vk: u32) -> bool {
+    if !EDITING.get() {
+        return false;
+    }
+    let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+    let ctrl = unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 };
+
+    let changed = QUERY.with_borrow_mut(|q| {
+        let len = q.chars().count();
+        let cur = CARET.get().min(len);
+        let (sa, sb) = selection(len);
+        match vk {
+            k if k == VK_LEFT.0 as u32 => {
+                let next = if !shift && sa != sb {
+                    sa
+                } else if ctrl {
+                    word_left(q, cur)
+                } else {
+                    cur.saturating_sub(1)
+                };
+                CARET.set(next);
+                if !shift {
+                    ANCHOR.set(next);
+                }
+                true
+            }
+            k if k == VK_RIGHT.0 as u32 => {
+                let next = if !shift && sa != sb {
+                    sb
+                } else if ctrl {
+                    word_right(q, cur)
+                } else {
+                    (cur + 1).min(len)
+                };
+                CARET.set(next);
+                if !shift {
+                    ANCHOR.set(next);
+                }
+                true
+            }
+            k if k == VK_HOME.0 as u32 => {
+                CARET.set(0);
+                if !shift {
+                    ANCHOR.set(0);
+                }
+                true
+            }
+            k if k == VK_END.0 as u32 => {
+                CARET.set(len);
+                if !shift {
+                    ANCHOR.set(len);
+                }
+                true
+            }
+            k if k == VK_DELETE.0 as u32 => {
+                if delete_selection(q) {
+                    sync_query_utf16();
+                    clear_results_if_any();
+                    return true;
+                }
+                if cur < len {
+                    q.replace_range(byte_pos(q, cur)..byte_pos(q, cur + 1), "");
+                    sync_query_utf16();
+                    clear_results_if_any();
+                    return true;
+                }
+                false
+            }
+            _ => false,
+        }
+    });
+    if changed {
+        reset_blink();
+    }
+    changed
+}
+
 pub fn key(c: char) -> bool {
     if !EDITING.get() {
         return false;
     }
     match c {
+        '\u{1}' => {
+            // Ctrl+A: select all
+            let len = QUERY.with_borrow(|q| q.chars().count());
+            ANCHOR.set(0);
+            CARET.set(len);
+            reset_blink();
+            return true;
+        }
         '\r' => {
             let query = QUERY.with_borrow(|q| q.trim().to_string());
             if query.is_empty() {
@@ -288,37 +479,83 @@ pub fn key(c: char) -> bool {
             return true;
         }
         '\u{8}' => {
-            QUERY.with_borrow_mut(|q| {
-                q.pop();
+            let changed = QUERY.with_borrow_mut(|q| {
+                if delete_selection(q) {
+                    return true;
+                }
+                let cur = CARET.get().min(q.chars().count());
+                if cur == 0 {
+                    return false;
+                }
+                q.replace_range(byte_pos(q, cur - 1)..byte_pos(q, cur), "");
+                CARET.set(cur - 1);
+                ANCHOR.set(cur - 1);
+                true
             });
+            if !changed {
+                return false;
+            }
         }
         '\u{7f}' => {
-            QUERY.with_borrow_mut(|q| {
-                let cut = q.trim_end().rfind(' ').map_or(0, |i| i + 1);
-                q.truncate(cut);
+            // Ctrl+Backspace
+            let changed = QUERY.with_borrow_mut(|q| {
+                if delete_selection(q) {
+                    return true;
+                }
+                let cur = CARET.get().min(q.chars().count());
+                if cur == 0 {
+                    return false;
+                }
+                let start = word_left(q, cur);
+                q.replace_range(byte_pos(q, start)..byte_pos(q, cur), "");
+                CARET.set(start);
+                ANCHOR.set(start);
+                true
             });
+            if !changed {
+                return false;
+            }
         }
         '\u{16}' => {
-            if let Some(pasted) = crate::clipboard::read_text() {
-                QUERY.with_borrow_mut(|q| {
-                    let room = QUERY_MAX.saturating_sub(q.chars().count());
-                    q.extend(
-                        pasted
-                            .chars()
-                            .map(|ch| if ch.is_control() { ' ' } else { ch })
-                            .take(room),
-                    );
-                });
+            // Ctrl+V paste at caret
+            let Some(pasted) = crate::clipboard::read_text() else {
+                return false;
+            };
+            let added = QUERY.with_borrow_mut(|q| {
+                delete_selection(q);
+                let room = QUERY_MAX.saturating_sub(q.chars().count());
+                let insert: String = pasted
+                    .chars()
+                    .map(|ch| if ch.is_control() { ' ' } else { ch })
+                    .take(room)
+                    .collect();
+                if insert.is_empty() {
+                    return false;
+                }
+                let cur = CARET.get().min(q.chars().count());
+                let at = byte_pos(q, cur);
+                q.insert_str(at, &insert);
+                let next = cur + insert.chars().count();
+                CARET.set(next);
+                ANCHOR.set(next);
+                true
+            });
+            if !added {
+                return false;
             }
         }
         ch if !ch.is_control() => {
             let added = QUERY.with_borrow_mut(|q| {
-                if q.chars().count() < QUERY_MAX {
-                    q.push(ch);
-                    true
-                } else {
-                    false
+                delete_selection(q);
+                if q.chars().count() >= QUERY_MAX {
+                    return false;
                 }
+                let cur = CARET.get().min(q.chars().count());
+                let at = byte_pos(q, cur);
+                q.insert(at, ch);
+                CARET.set(cur + 1);
+                ANCHOR.set(cur + 1);
+                true
             });
             if !added {
                 return false;
@@ -327,11 +564,8 @@ pub fn key(c: char) -> bool {
         _ => return false,
     }
     sync_query_utf16();
-    let mut s = state();
-    if s.results.take().is_some() {
-        drop(s);
-        bump();
-    }
+    clear_results_if_any();
+    reset_blink();
     true
 }
 
@@ -939,34 +1173,68 @@ pub fn draw(
                     MUTED,
                     [PAD + 30.0, BAR_Y, PAD + input_w - 10.0, BAR_Y + BAR_H],
                 );
+                if CARET_ON.get() {
+                    panel(PAD + 30.0, BAR_Y + 7.0, 2.0, BAR_H - 14.0, 1.0, PINK, 1.0);
+                }
             } else {
+                let text_left = PAD + 30.0;
+                let text_w = (input_w - 44.0).max(20.0);
+                let (sel_rect, caret_x) = QUERY.with_borrow(|q_str| {
+                    let layout = INPUT_LAYOUT.with_borrow_mut(|cache| {
+                        if let Some((cs, cw, l)) = cache.as_ref()
+                            && cs == q_str
+                            && (*cw - text_w).abs() < 0.5
+                        {
+                            return Some(l.clone());
+                        }
+                        let l = QUERY_UTF16.with_borrow(|q16| unsafe {
+                            fonts
+                                .dwrite
+                                .CreateTextLayout(q16, &fonts.label, text_w, BAR_H)
+                                .ok()
+                        })?;
+                        *cache = Some((q_str.clone(), text_w, l.clone()));
+                        Some(l)
+                    });
+                    let Some(layout) = layout else {
+                        return (None, text_left);
+                    };
+                    let hit_x = |char_idx: usize| -> f32 {
+                        let (mut px, mut py) = (0.0, 0.0);
+                        let mut m = DWRITE_HIT_TEST_METRICS::default();
+                        unsafe {
+                            let _ = layout.HitTestTextPosition(
+                                utf16_pos(q_str, char_idx),
+                                false,
+                                &mut px,
+                                &mut py,
+                                &mut m,
+                            );
+                        }
+                        text_left + px
+                    };
+                    let len = q_str.chars().count();
+                    let (sa, sb) = selection(len);
+                    let sel = (sa != sb).then(|| (hit_x(sa), hit_x(sb)));
+                    (sel, hit_x(CARET.get().min(len)))
+                });
+
+                if let Some((x1, x2)) = sel_rect {
+                    let sx = x1.min(x2);
+                    let sw = (x2 - x1).abs().max(4.0).min(PAD + input_w - 8.0 - sx);
+                    panel(sx, BAR_Y + 6.0, sw, BAR_H - 12.0, 5.0, ACCENT, 0.35);
+                }
                 QUERY_UTF16.with_borrow(|q| {
                     draw_u16(
                         q,
                         &fonts.label,
                         INK,
-                        [PAD + 30.0, BAR_Y, PAD + input_w - 14.0, BAR_Y + BAR_H],
+                        [text_left, BAR_Y, PAD + input_w - 14.0, BAR_Y + BAR_H],
                     );
-                    let mut cx = QUERY_CARET.get();
-                    if cx < 0.0 {
-                        cx = unsafe {
-                            fonts
-                                .dwrite
-                                .CreateTextLayout(q, &fonts.label, input_w - 44.0, BAR_H)
-                                .ok()
-                                .and_then(|layout| {
-                                    let mut metrics = DWRITE_TEXT_METRICS::default();
-                                    layout.GetMetrics(&mut metrics).ok()?;
-                                    Some(
-                                        PAD + 30.0 + metrics.widthIncludingTrailingWhitespace + 2.0,
-                                    )
-                                })
-                                .unwrap_or(PAD + 32.0)
-                        };
-                        QUERY_CARET.set(cx);
-                    }
+                });
+                if CARET_ON.get() {
                     panel(
-                        cx.min(PAD + input_w - 8.0),
+                        caret_x.min(PAD + input_w - 8.0),
                         BAR_Y + 7.0,
                         2.0,
                         BAR_H - 14.0,
@@ -974,7 +1242,7 @@ pub fn draw(
                         PINK,
                         1.0,
                     );
-                });
+                }
             }
 
             button(auto_rect, MINT, 0.14, 12.0);
@@ -1306,6 +1574,43 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         if inside(auto_rect) {
             close_search();
             use_auto();
+            return;
+        }
+        let input_w = auto_rect[0] - PAD - 6.0;
+        if inside([PAD, BAR_Y, input_w, BAR_H]) {
+            let local_x = (x - (PAD + 30.0)).max(0.0);
+            INPUT_LAYOUT.with_borrow(|cache| {
+                if let Some((q_str, _, layout)) = cache.as_ref() {
+                    let (mut trailing, mut inside_text) = (BOOL::default(), BOOL::default());
+                    let mut m = DWRITE_HIT_TEST_METRICS::default();
+                    if unsafe {
+                        layout.HitTestPoint(
+                            local_x,
+                            BAR_H / 2.0,
+                            &mut trailing,
+                            &mut inside_text,
+                            &mut m,
+                        )
+                    }
+                    .is_ok()
+                    {
+                        let u16_idx = m.textPosition + u32::from(trailing.as_bool());
+                        let char_idx = q_str
+                            .chars()
+                            .scan(0u32, |acc, ch| {
+                                let cur = *acc;
+                                *acc += ch.len_utf16() as u32;
+                                Some(cur)
+                            })
+                            .take_while(|&pos| pos < u16_idx)
+                            .count();
+                        CARET.set(char_idx);
+                        ANCHOR.set(char_idx);
+                    }
+                }
+            });
+            EDITING.set(true);
+            reset_blink();
             return;
         }
         let picked = {
