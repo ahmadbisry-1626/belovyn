@@ -51,10 +51,28 @@ pub fn draw(
     let right = width - PAD;
     let (hide, privacy, muted) = prefs::read(|p| (p.hide_popups, p.privacy, p.muted.clone()));
     let toggle = |on| if on { 0x8bdfff } else { 0x777777 };
-    let popups = if hide { "Popups: hidden" } else { "Popups: shown" };
-    let private = if privacy { "Privacy: on" } else { "Privacy: off" };
-    text(popups, &fonts.date, toggle(hide), [PAD, 90.0, PAD + 100.0, 108.0]);
-    text(private, &fonts.date, toggle(privacy), [PAD + 110.0, 90.0, PAD + 200.0, 108.0]);
+    let popups = if hide {
+        "Popups: hidden"
+    } else {
+        "Popups: shown"
+    };
+    let private = if privacy {
+        "Privacy: on"
+    } else {
+        "Privacy: off"
+    };
+    text(
+        popups,
+        &fonts.date,
+        toggle(hide),
+        [PAD, 90.0, PAD + 100.0, 108.0],
+    );
+    text(
+        private,
+        &fonts.date,
+        toggle(privacy),
+        [PAD + 110.0, 90.0, PAD + 200.0, 108.0],
+    );
     if state.items.is_empty() {
         text(
             "No notifications",
@@ -97,7 +115,12 @@ pub fn draw(
         } else {
             ("\u{EA8F}", 0x777777)
         };
-        text(bell, &fonts.icon, color, [right - 48.0, y + 8.0, right - 34.0, y + 28.0]);
+        text(
+            bell,
+            &fonts.icon,
+            color,
+            [right - 48.0, y + 8.0, right - 34.0, y + 28.0],
+        );
         text(
             "\u{E711}",
             &fonts.icon,

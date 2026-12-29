@@ -95,7 +95,10 @@ fn state() -> MutexGuard<'static, State> {
 }
 
 fn registry() -> Option<RegKey> {
-    RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY).ok().map(|k| k.0)
+    RegKey::predef(HKEY_CURRENT_USER)
+        .create_subkey(KEY)
+        .ok()
+        .map(|k| k.0)
 }
 
 fn fahrenheit() -> bool {
@@ -130,7 +133,10 @@ pub fn start(owner: HWND) {
 
 fn get(url: &str) -> Result<JsonObject> {
     let client = HttpClient::new()?;
-    client.DefaultRequestHeaders()?.UserAgent()?.TryParseAdd(h!("Belovyn/0.2"))?;
+    client
+        .DefaultRequestHeaders()?
+        .UserAgent()?
+        .TryParseAdd(h!("Belovyn/0.2"))?;
     let uri = Uri::CreateUri(&HSTRING::from(url))?;
     JsonObject::Parse(&client.GetStringAsync(&uri)?.get()?)
 }
@@ -141,7 +147,12 @@ fn background(work: impl FnOnce() + Send + 'static) {
     thread::spawn(move || unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
         work();
-        let _ = PostMessageW(Some(HWND(window as *mut _)), WM_WEATHER, WPARAM(0), LPARAM(0));
+        let _ = PostMessageW(
+            Some(HWND(window as *mut _)),
+            WM_WEATHER,
+            WPARAM(0),
+            LPARAM(0),
+        );
     });
 }
 
@@ -164,9 +175,16 @@ fn forecast(place: &Place) -> Result<Data> {
     let now = now.get(..13).unwrap_or_default();
     let times = hourly.GetNamedArray(h!("time"))?;
     let from = (0..times.Size()?)
-        .find(|&i| times.GetStringAt(i).is_ok_and(|t| t.to_string().starts_with(now)))
+        .find(|&i| {
+            times
+                .GetStringAt(i)
+                .is_ok_and(|t| t.to_string().starts_with(now))
+        })
         .unwrap_or(0);
-    let (temps, codes) = (hourly.GetNamedArray(h!("temperature_2m"))?, hourly.GetNamedArray(h!("weather_code"))?);
+    let (temps, codes) = (
+        hourly.GetNamedArray(h!("temperature_2m"))?,
+        hourly.GetNamedArray(h!("weather_code"))?,
+    );
     let lights = hourly.GetNamedArray(h!("is_day"))?;
     let hours = (from + 1..from + 7)
         .map(|i| {
@@ -200,7 +218,10 @@ fn forecast(place: &Place) -> Result<Data> {
         feels: number("apparent_temperature")?,
         humidity: number("relative_humidity_2m")?,
         wind: number("wind_speed_10m")?,
-        rain: daily.GetNamedArray(h!("precipitation_probability_max"))?.GetNumberAt(0).unwrap_or(0.0),
+        rain: daily
+            .GetNamedArray(h!("precipitation_probability_max"))?
+            .GetNumberAt(0)
+            .unwrap_or(0.0),
         code: number("weather_code")? as u32,
         day: number("is_day")? > 0.0,
         hours,
@@ -231,7 +252,11 @@ fn refresh() {
         let mut state = state();
         state.busy = false;
         // the city may have changed while we were waiting
-        if !state.place.as_ref().is_some_and(|p| p.lat == place.lat && p.lon == place.lon) {
+        if !state
+            .place
+            .as_ref()
+            .is_some_and(|p| p.lat == place.lat && p.lon == place.lon)
+        {
             return;
         }
         state.fetched = Some(Instant::now());
@@ -251,13 +276,20 @@ fn find(query: String) {
             );
             let json = get(&url)?;
             // "results" is left out when nothing matches
-            let Ok(list) = json.GetNamedArray(h!("results")) else { return Ok(Vec::new()) };
+            let Ok(list) = json.GetNamedArray(h!("results")) else {
+                return Ok(Vec::new());
+            };
             (0..list.Size()?)
                 .map(|i| {
                     let hit = list.GetObjectAt(i)?;
-                    let text = |name| hit.GetNamedString(&HSTRING::from(name)).map(|s| s.to_string());
-                    let region: Vec<String> =
-                        [text("admin1"), text("country")].into_iter().flatten().collect();
+                    let text = |name| {
+                        hit.GetNamedString(&HSTRING::from(name))
+                            .map(|s| s.to_string())
+                    };
+                    let region: Vec<String> = [text("admin1"), text("country")]
+                        .into_iter()
+                        .flatten()
+                        .collect();
                     Ok(Place {
                         name: text("name")?,
                         region: region.join(", "),
@@ -365,7 +397,12 @@ fn open_search() -> Result<()> {
             None,
         )?;
         let font = GetStockObject(DEFAULT_GUI_FONT);
-        SendMessageW(edit, WM_SETFONT, Some(WPARAM(font.0 as usize)), Some(LPARAM(1)));
+        SendMessageW(
+            edit,
+            WM_SETFONT,
+            Some(WPARAM(font.0 as usize)),
+            Some(LPARAM(1)),
+        );
         let _ = SetWindowSubclass(edit, Some(input_proc), 1, 0);
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(edit));
@@ -390,7 +427,11 @@ fn condition(code: u32, day: bool) -> (&'static str, &'static str) {
 }
 
 fn degrees(celsius: f64, f: bool) -> String {
-    let value = if f { celsius * 9.0 / 5.0 + 32.0 } else { celsius };
+    let value = if f {
+        celsius * 9.0 / 5.0 + 32.0
+    } else {
+        celsius
+    };
     format!("{}°", value.round())
 }
 
@@ -408,7 +449,12 @@ pub fn draw(
         target.DrawText(
             &utf16(s),
             format,
-            &D2D_RECT_F { left, top, right, bottom },
+            &D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
             brush,
             D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
             DWRITE_MEASURING_MODE_NATURAL,
@@ -418,29 +464,60 @@ pub fn draw(
     let state = state();
 
     if let Some(results) = &state.results {
-        text("Cancel", &fonts.date, 0x8bdfff, [right - 40.0, 90.0, right, 106.0]);
-        let title = if results.is_empty() { "No city found" } else { "Pick your city" };
+        text(
+            "Cancel",
+            &fonts.date,
+            0x8bdfff,
+            [right - 40.0, 90.0, right, 106.0],
+        );
+        let title = if results.is_empty() {
+            "No city found"
+        } else {
+            "Pick your city"
+        };
         text(title, &fonts.date, 0x888888, [PAD, 90.0, 200.0, 106.0]);
         for (i, place) in results.iter().enumerate() {
             let y = RESULT_TOP + RESULT_ROW * i as f32;
             unsafe {
                 brush.SetColor(&rgba(0xffffff, 0.05 * alpha));
-                target.FillRoundedRectangle(&rounded(PAD, y, right - PAD, RESULT_ROW - 3.0, 8.0), brush);
+                target.FillRoundedRectangle(
+                    &rounded(PAD, y, right - PAD, RESULT_ROW - 3.0, 8.0),
+                    brush,
+                );
             }
             let line = format!("{}  ·  {}", place.name, place.region);
-            text(&line, &fonts.date, 0xdddddd, [PAD + 10.0, y + 6.0, right, y + 22.0]);
+            text(
+                &line,
+                &fonts.date,
+                0xdddddd,
+                [PAD + 10.0, y + 6.0, right, y + 22.0],
+            );
         }
         return;
     }
 
     let Some(place) = &state.place else {
-        text("Click to set your city", &fonts.body, 0x8bdfff, [PAD, 140.0, right, 170.0]);
+        text(
+            "Click to set your city",
+            &fonts.body,
+            0x8bdfff,
+            [PAD, 140.0, right, 170.0],
+        );
         return;
     };
     let side = RIGHT_COLUMN - 10.0;
-    text(&format!("{}  ›", place.name), &fonts.date, 0x8bdfff, [PAD, 90.0, side, 106.0]);
+    text(
+        &format!("{}  ›", place.name),
+        &fonts.date,
+        0x8bdfff,
+        [PAD, 90.0, side, 106.0],
+    );
     let Some(data) = &state.data else {
-        let message = if state.failed { "Couldn't load. Click to retry" } else { "Loading..." };
+        let message = if state.failed {
+            "Couldn't load. Click to retry"
+        } else {
+            "Loading..."
+        };
         text(message, &fonts.body, 0x888888, [PAD, 140.0, right, 170.0]);
         return;
     };
@@ -459,9 +536,21 @@ pub fn draw(
             M32: y * (1.0 - scale),
         });
     }
-    text(&degrees(data.temp, f), &fonts.time, 0xffffff, [x, y - 10.0, x + 60.0, y + 10.0]);
+    text(
+        &degrees(data.temp, f),
+        &fonts.time,
+        0xffffff,
+        [x, y - 10.0, x + 60.0, y + 10.0],
+    );
     unsafe {
-        target.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+        target.SetTransform(&Matrix3x2 {
+            M11: 1.0,
+            M12: 0.0,
+            M21: 0.0,
+            M22: 1.0,
+            M31: 0.0,
+            M32: 0.0,
+        });
     }
     let wind = if f {
         format!("{} mph", (data.wind * 0.621371).round())
@@ -470,9 +559,30 @@ pub fn draw(
     };
     let lines = [
         (format!("{icon}  {label}"), 0xdddddd, 144.0),
-        (format!("Feels {}  ·  Hum {}%", degrees(data.feels, f), data.humidity), 0x888888, 164.0),
-        (format!("Wind {wind}  ·  Rain {}%", data.rain), 0x888888, 182.0),
-        (if f { "°F  (tap for °C)" } else { "°C  (tap for °F)" }.to_string(), 0x8bdfff, 210.0),
+        (
+            format!(
+                "Feels {}  ·  Hum {}%",
+                degrees(data.feels, f),
+                data.humidity
+            ),
+            0x888888,
+            164.0,
+        ),
+        (
+            format!("Wind {wind}  ·  Rain {}%", data.rain),
+            0x888888,
+            182.0,
+        ),
+        (
+            if f {
+                "°F  (tap for °C)"
+            } else {
+                "°C  (tap for °F)"
+            }
+            .to_string(),
+            0x8bdfff,
+            210.0,
+        ),
     ];
     for (line, color, top) in lines {
         text(&line, &fonts.date, color, [PAD, top, side, top + 16.0]);
@@ -488,13 +598,30 @@ pub fn draw(
     }
     for (i, (date, high, low, code)) in data.days.iter().enumerate() {
         let top = 148.0 + 17.0 * i as f32;
-        let part = |range: std::ops::Range<usize>| date.get(range).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let part = |range: std::ops::Range<usize>| {
+            date.get(range).and_then(|s| s.parse().ok()).unwrap_or(1)
+        };
         let number = to_days(part(0..4), part(5..7), part(8..10));
         let name = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][weekday(number) as usize];
-        text(name, &fonts.date, 0x888888, [RIGHT_COLUMN + 10.0, top, RIGHT_COLUMN + 60.0, top + 16.0]);
-        text(condition(*code, true).0, &fonts.body, 0xffffff, [RIGHT_COLUMN + 80.0, top, RIGHT_COLUMN + 120.0, top + 16.0]);
+        text(
+            name,
+            &fonts.date,
+            0x888888,
+            [RIGHT_COLUMN + 10.0, top, RIGHT_COLUMN + 60.0, top + 16.0],
+        );
+        text(
+            condition(*code, true).0,
+            &fonts.body,
+            0xffffff,
+            [RIGHT_COLUMN + 80.0, top, RIGHT_COLUMN + 120.0, top + 16.0],
+        );
         let range = format!("{} / {}", degrees(*high, f), degrees(*low, f));
-        text(&range, &fonts.body, 0xdddddd, [right - 110.0, top, right, top + 16.0]);
+        text(
+            &range,
+            &fonts.body,
+            0xdddddd,
+            [right - 110.0, top, right, top + 16.0],
+        );
     }
 }
 
@@ -509,7 +636,11 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
 
     if let Some(results) = &state.results {
         let picked = (y >= RESULT_TOP)
-            .then(|| results.get(((y - RESULT_TOP) / RESULT_ROW) as usize).cloned())
+            .then(|| {
+                results
+                    .get(((y - RESULT_TOP) / RESULT_ROW) as usize)
+                    .cloned()
+            })
             .flatten();
         let cancel = y < RESULT_TOP && x > right - 52.0;
         if cancel {

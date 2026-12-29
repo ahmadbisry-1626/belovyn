@@ -36,7 +36,11 @@ impl Item {
     fn new(path: String) -> Self {
         let meta = fs::metadata(&path);
         let folder = meta.as_ref().is_ok_and(|m| m.is_dir());
-        Self { folder, missing: meta.is_err(), path }
+        Self {
+            folder,
+            missing: meta.is_err(),
+            path,
+        }
     }
 }
 
@@ -59,8 +63,13 @@ fn save(items: &[Item]) {
 }
 
 pub fn start() {
-    let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else { return };
-    let items = data.split('\0').filter(|p| !p.is_empty()).map(|p| Item::new(p.to_string()));
+    let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else {
+        return;
+    };
+    let items = data
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(|p| Item::new(p.to_string()));
     ITEMS.set(items.collect());
 }
 
@@ -93,7 +102,14 @@ pub fn add(drop: HDROP) {
 fn shell(file: PCWSTR, arguments: &str) {
     let arguments: Vec<u16> = arguments.encode_utf16().chain([0]).collect();
     unsafe {
-        ShellExecuteW(None, w!("open"), file, PCWSTR(arguments.as_ptr()), None, SW_SHOWNORMAL);
+        ShellExecuteW(
+            None,
+            w!("open"),
+            file,
+            PCWSTR(arguments.as_ptr()),
+            None,
+            SW_SHOWNORMAL,
+        );
     }
 }
 
@@ -120,7 +136,12 @@ pub fn draw(
         target.DrawText(
             &utf16(s),
             format,
-            &D2D_RECT_F { left, top, right, bottom },
+            &D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
             brush,
             D2D1_DRAW_TEXT_OPTIONS_CLIP,
             DWRITE_MEASURING_MODE_NATURAL,
@@ -130,11 +151,26 @@ pub fn draw(
 
     ITEMS.with_borrow(|items| {
         if items.is_empty() {
-            text("Drop files or folders on the island to pin them", &fonts.date, 0x888888, [PAD, 140.0, right, 180.0]);
+            text(
+                "Drop files or folders on the island to pin them",
+                &fonts.date,
+                0x888888,
+                [PAD, 140.0, right, 180.0],
+            );
             return;
         }
-        text(&format!("{} pinned", items.len()), &fonts.date, 0x888888, [PAD, 90.0, 120.0, 106.0]);
-        text("Clear all", &fonts.date, 0x8bdfff, [right - 46.0, 90.0, right, 106.0]);
+        text(
+            &format!("{} pinned", items.len()),
+            &fonts.date,
+            0x888888,
+            [PAD, 90.0, 120.0, 106.0],
+        );
+        text(
+            "Clear all",
+            &fonts.date,
+            0x8bdfff,
+            [right - 46.0, 90.0, right, 106.0],
+        );
         for (row, item) in items.iter().skip(SCROLL.get()).take(ROWS).enumerate() {
             let y = TOP + ROW * row as f32;
             unsafe {
@@ -142,16 +178,36 @@ pub fn draw(
                 target.FillRoundedRectangle(&rounded(PAD, y, right - PAD, ROW - 3.0, 8.0), brush);
             }
             let glyph = if item.folder { "\u{E8B7}" } else { "\u{E7C3}" };
-            text(glyph, &fonts.icon, 0x8bdfff, [PAD + 8.0, y + 4.0, PAD + 24.0, y + 24.0]);
+            text(
+                glyph,
+                &fonts.icon,
+                0x8bdfff,
+                [PAD + 8.0, y + 4.0, PAD + 24.0, y + 24.0],
+            );
             let name = Path::new(&item.path)
                 .file_name()
                 .map_or_else(|| item.path.clone(), |n| n.to_string_lossy().into_owned());
             let color = if item.missing { 0x666666 } else { 0xdddddd };
             let name: String = name.chars().take(100).collect();
-            text(&name, &fonts.date, color, [PAD + 30.0, y + 6.0, right - 58.0, y + 22.0]);
+            text(
+                &name,
+                &fonts.date,
+                color,
+                [PAD + 30.0, y + 6.0, right - 58.0, y + 22.0],
+            );
             // reveal in Explorer, remove
-            text("\u{E838}", &fonts.icon, 0x777777, [right - 48.0, y + 4.0, right - 32.0, y + 24.0]);
-            text("\u{E711}", &fonts.icon, 0x777777, [right - 22.0, y + 4.0, right - 8.0, y + 24.0]);
+            text(
+                "\u{E838}",
+                &fonts.icon,
+                0x777777,
+                [right - 48.0, y + 4.0, right - 32.0, y + 24.0],
+            );
+            text(
+                "\u{E711}",
+                &fonts.icon,
+                0x777777,
+                [right - 22.0, y + 4.0, right - 8.0, y + 24.0],
+            );
         }
     });
 }
@@ -190,6 +246,10 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
 
 pub fn scroll(down: bool) {
     let last = ITEMS.with_borrow(|i| i.len().saturating_sub(ROWS));
-    let next = if down { SCROLL.get() + 1 } else { SCROLL.get().saturating_sub(1) };
+    let next = if down {
+        SCROLL.get() + 1
+    } else {
+        SCROLL.get().saturating_sub(1)
+    };
     SCROLL.set(next.min(last));
 }
