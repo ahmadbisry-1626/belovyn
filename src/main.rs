@@ -52,7 +52,7 @@ const TICK: usize = 4;
 const HOTKEY: i32 = 1;
 const OPEN_MS: f32 = 450.0;
 const TAB_MS: f32 = 280.0;
-const BLINK_MS: f32 = 200.0;
+const BLINK_MS: f32 = 380.0;
 const LOOK_MS: f32 = 600.0;
 
 // A value that eases toward a target
@@ -196,13 +196,9 @@ impl App {
     }
 
     fn render(&mut self, hwnd: HWND) {
-        let eye = match self.blink {
-            Some(b) => {
-                let t = (b.elapsed().as_secs_f32() * 1000.0 / BLINK_MS).min(1.0);
-                1.0 - 0.92 * (t * std::f32::consts::PI).sin()
-            }
-            None => 1.0,
-        };
+        let eye = self.blink.map_or(1.0, |b| {
+            eyes::blink_curve(b.elapsed().as_secs_f32() * 1000.0 / BLINK_MS)
+        });
         let view = ui::View {
             open: self.open.value,
             eye,

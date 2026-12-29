@@ -1,5 +1,3 @@
-// Belovyn's face. It watches your cursor, sings along, dozes off,
-// gets startled by alerts and melts when you point at it.
 use crate::{fx, media, notifs, prefs, system, ui::rgba};
 use std::{cell::Cell, f32::consts::PI, time::Instant};
 use windows::Win32::{
@@ -17,8 +15,6 @@ use windows_numerics::Vector2;
 pub const TIMER: usize = 11;
 
 const WHITE: u32 = 0xfff6fa;
-const PUPIL: u32 = 0x1e1b24;
-const PINK: u32 = 0xff9eb5;
 const GREEN: u32 = 0x6ee7a0;
 const GLOW: u32 = 0xd8bbff;
 const NOTE: u32 = 0xffb3d9;
@@ -44,6 +40,7 @@ thread_local! {
     static ALERTED: Cell<Option<Instant>> = const { Cell::new(None) };
     static SEEN: Cell<(u8, i32, i32)> = const { Cell::new((0, 0, 0)) };
     static SKIP: Cell<bool> = const { Cell::new(false) };
+    static EYE: Cell<((f32, f32), Option<Instant>)> = const { Cell::new(((0.0, 0.0), None)) };
 }
 
 fn idle_ms() -> u32 {
@@ -127,7 +124,9 @@ pub fn tick(hwnd: HWND, open: bool) -> bool {
             Mood::Sleepy => !SKIP.replace(!SKIP.get()), // half speed while asleep
             _ => false,
         };
-    changed || blinking || alive
+    let (ex, ey) = EYE.get().0;
+    let chasing = prefs::read(|p| p.eyes) == 0 && (x - ex).hypot(y - ey) > 0.01;
+    changed || blinking || chasing || alive
 }
 
 fn lid(goal: f32) -> f32 {
@@ -141,6 +140,35 @@ fn lid(goal: f32) -> f32 {
     };
     LID.set((value, Some(now)));
     value
+}
+
+// Eases the eyes toward the cursor, returns (position, distance left)
+fn follow(goal: (f32, f32)) -> ((f32, f32), f32) {
+    let now = Instant::now();
+    let ((x, y), last) = EYE.get();
+    let step = last.map_or(0.0, |l| (now - l).as_secs_f32().min(0.05));
+    let k = if prefs::read(|p| p.animations) {
+        (step * 18.0).min(1.0)
+    } else {
+        1.0
+    };
+    let pos = (x + (goal.0 - x) * k, y + (goal.1 - y) * k);
+    EYE.set((pos, Some(now)));
+    (pos, (goal.0 - pos.0).hypot(goal.1 - pos.1))
+}
+
+// 1 = open, 0 = shut, above 1 = the bouncy stretch after opening
+pub fn blink_curve(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    if t < 0.22 {
+        let p = t / 0.22;
+        1.0 - p * p
+    } else if t < 0.52 {
+        0.0
+    } else {
+        let u = (t - 0.52) / 0.48 - 1.0;
+        1.0 + 3.5 * u * u * u + 2.5 * u * u
+    }
 }
 
 pub fn draw(
@@ -158,7 +186,8 @@ pub fn draw(
         _ if notifs::state().alert().is_some() => Mood::Alert,
         _ => Mood::Awake,
     };
-    let gaze = if mode == 0 { GAZE.get() } else { (0.0, 0.0) };
+    let goal = if mode == 0 { GAZE.get() } else { (0.0, 0.4) };
+    let (gaze, travel) = follow(goal);
     let lid = lid(shut(mood));
     let t = fx::seconds();
     let collapsed = (1.0 - open * 3.0).clamp(0.0, 1.0);
@@ -198,6 +227,12 @@ pub fn draw(
         };
         target.FillEllipse(&shape, brush);
     };
+    let capsule = |x: f32, y: f32, w: f32, h: f32, color: u32, alpha: f32| unsafe {
+        brush.SetColor(&rgba(color, alpha));
+        let radius = (w.min(h) / 2.0).min(4.0);
+        let shape = crate::ui::rounded(x - w / 2.0, y - h / 2.0, w, h, radius);
+        target.FillRoundedRectangle(&shape, brush);
+    };
     let stroke = |from: (f32, f32), to: (f32, f32), color: u32, alpha: f32| unsafe {
         brush.SetColor(&rgba(color, alpha));
         let a = Vector2 {
@@ -210,44 +245,57 @@ pub fn draw(
 
     let color = if mood == Mood::Alert { GREEN } else { WHITE };
     let halo = if mood == Mood::Alert { GREEN } else { GLOW };
-    let blush = if mood == Mood::Loved { 1.3 } else { 1.0 };
+    let big = if mood == Mood::Alert { 1.12 } else { 1.0 };
 
     for side in [-1.0_f32, 1.0] {
-        let x = center + 7.5 * side + look + sway + gaze.0 * 1.2;
-        let y = middle + bob + gaze.1 * 0.8;
+        let x = center + 8.0 * side + look + sway + gaze.0 * 5.0;
+        let y = middle + bob + (gaze.1 - 0.4) * 6.0;
+        // squint while darting, lids lower a bit when looking down
+        let squint = 1.0 - (travel * 0.6).min(0.35) - (gaze.1 - 0.4).max(0.0) * 0.3;
 
-        if glow {
-            fill(x, y, 8.0, 9.5, halo, 0.10);
-        }
         if lid > 0.6 {
-            // closed eyes are a row of dots: ^ when happy, a soft U asleep
-            let curve = if mood == Mood::Sleepy { -2.6 } else { 3.6 };
-            for i in -8..=8 {
-                let p = i as f32 / 8.0;
-                let dip = curve * (p * p - 0.45);
-                fill(x + p * 4.4, y + dip, 1.2, 1.2, color, 1.0);
+            // closed eyes: ^ when happy, a soft U asleep
+            let curve = if mood == Mood::Sleepy { -2.6 } else { 4.2 };
+            for i in -24..=24 {
+                let p = i as f32 / 24.0;
+                let px = x + p * 4.6;
+                let py = y + curve * (p * p - 0.45);
+                if glow {
+                    fill(px, py, 2.6, 2.6, halo, 0.015);
+                }
+                fill(px, py, 1.4, 1.4, color, 1.0);
             }
+        } else if blink < 0.2 {
+            for i in -24..=24 {
+                let p = i as f32 / 24.0;
+                fill(x + p * 4.8, y - 3.0 * (p * p - 0.45), 1.3, 1.3, color, 1.0);
+            }
+            // two little lashes on the outer corner
+            stroke(
+                (x + side * 4.6, y - 1.6),
+                (x + side * 7.4, y - 3.4),
+                color,
+                1.0,
+            );
+            stroke((x + side * 3.8, y), (x + side * 7.0, y - 0.2), color, 1.0);
         } else {
-            let big = if mood == Mood::Alert { 1.12 } else { 1.0 };
-            let ry = 6.4 * big * blink * (1.0 - lid);
-            fill(x, y, 4.6 * big, ry.max(0.8), color, 1.0);
-            if ry > 3.5 {
-                let px = x + gaze.0 * 1.6;
-                let py = y + gaze.1 * 2.4 - 0.8;
-                fill(px, py, 2.8, 3.4_f32.min(ry - 1.4), PUPIL, 1.0);
-                fill(px + 1.0, py - 1.2, 1.1, 1.1, WHITE, 1.0);
-                fill(px - 1.0, py + 1.3, 0.5, 0.5, WHITE, 0.8);
+            let w = 8.0 * big * (1.0 + (1.0 - blink) * 0.3);
+            let h = (13.0 * big * squint * blink * (1.0 - lid)).max(1.8);
+            if glow {
+                capsule(x, y, w + 6.0, h + 6.0, halo, 0.08);
+                capsule(x, y, w + 3.0, h + 3.0, halo, 0.14);
             }
+            capsule(x, y, w, h, color, 1.0);
         }
-        // rosy cheeks
-        fill(
-            x + side * 6.0,
-            y + 8.5,
-            4.2 * blush,
-            2.2 * blush,
-            PINK,
-            0.72,
-        );
+    }
+
+    let shine = ((blink - 1.0) * 6.0).clamp(0.0, 1.0) * collapsed;
+    if shine > 0.0 {
+        let x = center + look + gaze.0 * 5.0 + 19.0;
+        let y = middle - 9.0;
+        let s = 2.0 + shine * 2.0;
+        stroke((x - s, y), (x + s, y), WHITE, shine);
+        stroke((x, y - s), (x, y + s), WHITE, shine);
     }
 
     // notes float up while humming, z's while asleep
@@ -259,7 +307,7 @@ pub fn draw(
                 continue;
             }
             let p = (t / speed + offset).fract();
-            let x = center + side * 19.0 + (p * 2.0 * PI).sin() * 2.0;
+            let x = center + side * 20.0 + (p * 2.0 * PI).sin() * 2.0;
             let y = 27.0 - p * 18.0;
             let alpha = (p * PI).sin() * collapsed;
             if music {
