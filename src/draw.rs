@@ -11,7 +11,6 @@ use windows::{
     },
     core::Result,
 };
-use windows_numerics::Vector2;
 
 const NOTCH: (f32, f32) = (155.0, 45.0);
 const PANEL: (f32, f32) = (580.0, 260.0);
@@ -118,7 +117,7 @@ impl Canvas {
             let body = ui::rounded(0.0, 0.0, w, h, radius);
             self.target.FillRoundedRectangle(&body, &brush);
 
-            let (glow, offset) = crate::prefs::read(|p| (p.glow, p.top_offset));
+            let offset = crate::prefs::read(|p| p.top_offset);
             if offset == 0 {
                 let top = D2D_RECT_F {
                     left: 0.0,
@@ -135,42 +134,12 @@ impl Canvas {
             let border = ui::rounded(0.5, top, w - 1.0, h - 0.5 - top, radius);
             self.target.DrawRoundedRectangle(&border, &brush, 1.0, None);
 
-            // Eyes + cute pastel blush cheeks
-            let eyes = crate::notch::eyes_center(w, view.open);
-            for (side, x) in [-1.0_f32, 1.0_f32]
-                .into_iter()
-                .zip([eyes - 7.5 + view.look, eyes + 7.5 + view.look])
-            {
-                let oval = |grow: f32| D2D1_ELLIPSE {
-                    point: Vector2 {
-                        X: x,
-                        Y: NOTCH.1 / 2.0 - 1.0,
-                    },
-                    radiusX: 4.0 + grow,
-                    radiusY: 6.2 * view.eye + grow,
-                };
-                if glow {
-                    brush.SetColor(&rgba(0xD8BBFF, 0.12));
-                    self.target.FillEllipse(&oval(4.0), &brush);
-                    self.target.FillEllipse(&oval(2.0), &brush);
-                }
-                brush.SetColor(&rgba(0xFFF6FA, 1.0));
-                self.target.FillEllipse(&oval(0.0), &brush);
-
-                // Rosy blush cheek slightly below & outward from each eye
-                brush.SetColor(&rgba(0xFF9EB5, 0.72));
-                self.target.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: Vector2 {
-                            X: x + side * 6.0,
-                            Y: NOTCH.1 / 2.0 + 7.5,
-                        },
-                        radiusX: 4.2,
-                        radiusY: 2.2,
-                    },
-                    &brush,
-                );
-            }
+            crate::eyes::draw(
+                &self.target,
+                &brush,
+                (crate::notch::eyes_center(w, view.open), NOTCH.1 / 2.0 - 1.0),
+                (view.open, view.eye, view.look),
+            );
 
             crate::notch::draw(&self.target, &brush, &self.fonts, view.open, w);
 

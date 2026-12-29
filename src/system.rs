@@ -38,8 +38,10 @@ pub fn apply(hwnd: HWND) {
         if show && eyes == 0 {
             GLANCE.set(0);
             SetTimer(Some(hwnd), LOOK, 1800, None);
+            SetTimer(Some(hwnd), crate::eyes::TIMER, 40, None);
         } else {
             let _ = KillTimer(Some(hwnd), LOOK);
+            let _ = KillTimer(Some(hwnd), crate::eyes::TIMER);
         }
     }
 }

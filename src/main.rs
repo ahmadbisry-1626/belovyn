@@ -6,6 +6,7 @@ mod calendar;
 mod clipboard;
 mod draw;
 mod eyedropper;
+mod eyes;
 mod fx;
 mod lyrics;
 mod lyrics_view;
@@ -395,6 +396,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_TIMER if wp.0 == FRAME => with_app(|app| app.frame(hwnd)),
+        WM_TIMER if wp.0 == eyes::TIMER => with_app(|app| {
+            if eyes::tick(hwnd, app.open.value > 0.0) {
+                app.render(hwnd);
+            }
+        }),
         WM_TIMER if wp.0 == BLINK => with_app(|app| {
             app.blink = Some(Instant::now());
             animate(hwnd);
