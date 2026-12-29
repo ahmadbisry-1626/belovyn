@@ -132,6 +132,7 @@ impl App {
         let wants_keys = match self.tab {
             0 => tools::typing(),
             4 => calendar::editing(),
+            5 => weather::editing(),
             _ => false,
         };
         wants_keys && self.open.to > 0.0 && unsafe { GetFocus() } == hwnd
@@ -143,9 +144,14 @@ impl App {
 
     fn set_tab(&mut self, hwnd: HWND, tab: usize) {
         calendar::finish();
+        weather::finish();
         self.tab = tab;
         self.pill.go(tab as f32);
-        let wide = if tab == 3 || tab == 4 { 1.0 } else { 0.0 };
+        let wide = if tab == 3 || tab == 4 || tab == 5 {
+            1.0
+        } else {
+            0.0
+        };
         if self.wide.to != wide {
             self.wide.go(wide);
         }
@@ -158,6 +164,7 @@ impl App {
         }
         if to == 0.0 {
             calendar::finish();
+            weather::finish();
         }
         self.open.go(to);
         animate(hwnd);
@@ -309,10 +316,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_CHAR => with_app(|app| {
             let typed = char::from_u32(wp.0 as u32);
-            let handle = if app.tab == 4 {
-                calendar::key
-            } else {
-                calculator::key
+            let handle = match app.tab {
+                4 => calendar::key,
+                5 => weather::key,
+                _ => calculator::key,
             };
             if app.typing(hwnd) && typed.is_some_and(handle) {
                 app.render(hwnd);
@@ -321,6 +328,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // clicked somewhere else while typing: close the panel
         WM_KILLFOCUS => with_app(|app| {
             calendar::finish();
+            weather::finish();
             let (mut cursor, mut area) = (POINT::default(), RECT::default());
             unsafe {
                 let _ = GetCursorPos(&mut cursor);
@@ -381,6 +389,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     handled = true;
                 } else if app.tab == 5 && app.open.value >= 0.9 {
                     weather::click(lp, app.canvas.scale(), app.width());
+                    if weather::editing() {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                        }
+                    }
                     app.render(hwnd);
                     handled = true;
                 }
