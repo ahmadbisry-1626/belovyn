@@ -32,6 +32,7 @@ pub struct View {
     pub eye: f32,
     pub look: f32,
     pub pill: f32,
+    pub wide: f32,
     pub tab: usize,
     pub hover: Option<usize>,
 }
@@ -162,8 +163,15 @@ pub fn rounded(left: f32, top: f32, width: f32, height: f32, radius: f32) -> D2D
     }
 }
 
-fn tab_width(panel_width: f32) -> f32 {
-    (panel_width - PAD * 2.0 - 6.0) / TABS.len() as f32
+// The tab bar stays the same size in the middle, so tabs never run from the cursor
+const BAR: f32 = 580.0;
+
+// left edge and width of the whole bar, and the width of one tab
+fn tab_bar(panel_width: f32) -> (f32, f32, f32) {
+    let bar = panel_width.min(BAR);
+    let left = (panel_width - bar) / 2.0 + PAD;
+    let width = bar - PAD * 2.0;
+    (left, width, (width - 6.0) / TABS.len() as f32)
 }
 
 pub fn gear_at(x: f32, y: f32, panel_width: f32) -> bool {
@@ -171,11 +179,12 @@ pub fn gear_at(x: f32, y: f32, panel_width: f32) -> bool {
 }
 
 pub fn tab_at(x: f32, y: f32, panel_width: f32) -> Option<usize> {
-    let offset = x - PAD - 3.0;
+    let (left, _, tab_w) = tab_bar(panel_width);
+    let offset = x - left - 3.0;
     if offset < 0.0 || !(PILL_TOP..PILL_TOP + PILL_H).contains(&y) {
         return None;
     }
-    let index = (offset / tab_width(panel_width)) as usize;
+    let index = (offset / tab_w) as usize;
     (index < TABS.len()).then_some(index)
 }
 
@@ -252,15 +261,11 @@ pub fn panel(
     );
 
     // Recessed tab capsule
-    let tab_w = tab_width(width);
-    fill(
-        rounded(PAD, PILL_TOP, width - PAD * 2.0, PILL_H, 16.0),
-        0x16131C,
-        0.95,
-    );
+    let (left, bar, tab_w) = tab_bar(width);
+    fill(rounded(left, PILL_TOP, bar, PILL_H, 16.0), 0x16131C, 0.95);
 
     // Puffy pastel lavender active glider pill
-    let glider = PAD + 3.0 + tab_w * view.pill;
+    let glider = left + 3.0 + tab_w * view.pill;
     fill(
         rounded(glider, PILL_TOP + 3.0, tab_w, 26.0, 13.0),
         0xD8BBFF,
@@ -276,9 +281,9 @@ pub fn panel(
             0xA69EB8
         };
         let content = ICON_W + GAP + fonts.widths[i];
-        let x = PAD + 3.0 + tab_w * i as f32 + (tab_w - content) / 2.0;
+        let x = left + 3.0 + tab_w * i as f32 + (tab_w - content) / 2.0;
         let (top, bottom) = (PILL_TOP + 3.0, PILL_TOP + 29.0);
-        let tab = [PAD + 3.0 + tab_w * i as f32, top, tab_w, 26.0];
+        let tab = [left + 3.0 + tab_w * i as f32, top, tab_w, 26.0];
         crate::fx::zone(tab).glow(target, brush, 13.0, alpha);
         text(icon, &fonts.icon, color, [x, top, x + ICON_W + 2.0, bottom]);
         text(

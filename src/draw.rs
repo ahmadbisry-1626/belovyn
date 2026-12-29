@@ -14,11 +14,13 @@ use windows::{
 
 const NOTCH: (f32, f32) = (155.0, 45.0);
 const PANEL: (f32, f32) = (580.0, 260.0);
-const MAX: (f32, f32) = (640.0, 300.0);
+const WIDE: f32 = 720.0; // the Calendar tab
+const MAX: (f32, f32) = (780.0, 300.0);
 const RADIUS: f32 = 24.0;
 
-pub fn width(open: f32) -> f32 {
-    (NOTCH.0 + (PANEL.0 - NOTCH.0) * open).clamp(NOTCH.0, MAX.0)
+pub fn width(open: f32, wide: f32) -> f32 {
+    let panel = PANEL.0 + (WIDE - PANEL.0) * wide;
+    (NOTCH.0 + (panel - NOTCH.0) * open).clamp(NOTCH.0, MAX.0)
 }
 
 pub struct Canvas {
@@ -87,7 +89,8 @@ impl Canvas {
         self.resize(scale)?;
 
         let notch = crate::notch::prepare(hwnd, &self.fonts);
-        let w = (notch + (PANEL.0 - notch) * view.open).clamp(NOTCH.0, MAX.0);
+        let panel = PANEL.0 + (WIDE - PANEL.0) * view.wide;
+        let w = (notch + (panel - notch) * view.open).clamp(NOTCH.0, MAX.0);
         let h = (NOTCH.1 + (PANEL.1 - NOTCH.1) * view.open).clamp(NOTCH.1, MAX.1);
         let size = SIZE {
             cx: (w * scale).round() as i32,

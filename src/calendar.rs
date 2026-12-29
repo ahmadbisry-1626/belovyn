@@ -1,7 +1,10 @@
 use crate::fx;
 use crate::ui::{Fonts, rgba, rounded, utf16};
-use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    time::Instant,
+};
 use windows::{
     Foundation::DateTime,
     Globalization::{Calendar, CalendarIdentifiers},
@@ -15,35 +18,29 @@ use windows::{
     },
     core::{HSTRING, Result},
 };
-use windows::{
-    Win32::{
-        Foundation::{HINSTANCE, HWND, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{DEFAULT_GUI_FONT, GetStockObject},
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Controls::EM_SETLIMITTEXT,
-            HiDpi::GetDpiForWindow,
-            Input::KeyboardAndMouse::{SetFocus, VK_ESCAPE, VK_RETURN},
-            Shell::{DefSubclassProc, SetWindowSubclass},
-            WindowsAndMessaging::*,
-        },
-    },
-    core::w,
-};
 use windows_numerics::Vector2;
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
-pub const WM_NOTE: u32 = WM_APP + 24;
 const NOTES_KEY: &str = r"Software\Belovyn\Native\Events";
+const NOTE_MAX: usize = 140;
 
+// month grid on the left, the chosen day on the right
 const PAD: f32 = 16.0;
-const GRID: f32 = 190.0; // where the month grid begins
-const HEAD: f32 = 86.0;
-const DOW: f32 = 106.0;
-const ROW: f32 = 22.0;
-const ROWS_TOP: f32 = 121.0;
-const RED: u32 = 0xff7b86;
+const GRID_W: f32 = 380.0;
+const CARD: f32 = PAD + GRID_W + 16.0; // left edge of the day card
+const HEAD: f32 = 88.0;
+const DOW: f32 = 110.0;
+const ROWS_TOP: f32 = 127.0;
+const ROW: f32 = 20.5;
+const GLIDE_MS: f32 = 340.0;
+
+const INK: u32 = 0xfff6fa;
+const MUTED: u32 = 0x9a93a8;
+const FAINT: u32 = 0x57525f;
+const DARK: u32 = 0x1e1b24;
+const RED: u32 = 0xff8a94;
 const ACCENT: u32 = 0xd8bbff;
+const PINK: u32 = 0xffb3d9;
 const AMBER: u32 = 0xffd98a;
 const MONTHS: [&str; 12] = [
     "January",
@@ -81,13 +78,13 @@ thread_local! {
     static VIEW: Cell<Option<(i64, i64)>> = const { Cell::new(None) }; // None = this month
     static SELECTED: Cell<Option<i64>> = const { Cell::new(None) }; // None = today
     static CACHE: RefCell<((i64, i64, i64), Vec<Day>)> = RefCell::default();
-}
-
-thread_local! {
     static NOTES: RefCell<HashMap<i64, String>> = RefCell::new(load_notes());
-    static OWNER: Cell<isize> = const { Cell::new(0) };
-    static EDITOR: Cell<isize> = const { Cell::new(0) };
-    static EDITING: Cell<i64> = const { Cell::new(0) };
+    static EDITING: Cell<Option<i64>> = const { Cell::new(None) };
+    static BEFORE: RefCell<String> = RefCell::default(); // the note before editing, for Esc
+    // the selection blob: (from, to, started), each spot is (column, row)
+    static GLIDE: Cell<((f32, f32), (f32, f32), Option<Instant>)> =
+        const { Cell::new(((0.0, 0.0), (0.0, 0.0), None)) };
+    static SHOWN: Cell<(i64, i64)> = const { Cell::new((0, 0)) }; // month last drawn
 }
 
 fn notes_key() -> Option<RegKey> {
@@ -126,123 +123,67 @@ fn save_note(day: i64, note: &str) {
     });
 }
 
-// Splits a long note so it fits the card
-fn two_lines(note: &str) -> (&str, &str) {
-    let Some((limit, _)) = note.char_indices().nth(20) else {
-        return (note, "");
+fn note_of(day: i64) -> String {
+    NOTES.with_borrow(|n| n.get(&day).cloned().unwrap_or_default())
+}
+
+// ---- typing on the island ----
+
+pub fn editing() -> bool {
+    EDITING.get().is_some()
+}
+
+fn start_editing(day: i64) {
+    BEFORE.set(note_of(day));
+    EDITING.set(Some(day));
+}
+
+// Every key is already saved, this only tidies up
+pub fn finish() {
+    if let Some(day) = EDITING.take() {
+        save_note(day, note_of(day).trim());
+    }
+}
+
+pub fn key(c: char) -> bool {
+    let Some(day) = EDITING.get() else {
+        return false;
     };
-    let cut = note[..limit].rfind(' ').unwrap_or(limit);
-    (&note[..cut], note[cut..].trim_start())
-}
-
-// Enter saves, Esc cancels
-unsafe extern "system" fn input_proc(
-    edit: HWND,
-    msg: u32,
-    wp: WPARAM,
-    lp: LPARAM,
-    _id: usize,
-    _data: usize,
-) -> LRESULT {
-    unsafe {
-        let key = wp.0 as u16;
-        let ours = key == VK_RETURN.0 || key == VK_ESCAPE.0;
-        if msg == WM_KEYDOWN && ours {
-            if key == VK_RETURN.0 {
-                let mut buffer = [0u16; 100];
-                let length = GetWindowTextW(edit, &mut buffer) as usize;
-                let note = String::from_utf16_lossy(&buffer[..length]);
-                save_note(EDITING.get(), note.trim());
-                let owner = HWND(OWNER.get() as *mut _);
-                let _ = PostMessageW(Some(owner), WM_NOTE, WPARAM(0), LPARAM(0));
-            }
-            if let Ok(window) = GetParent(edit) {
-                let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            return LRESULT(0);
+    let mut note = note_of(day);
+    match c {
+        '\r' => {
+            finish();
+            return true;
         }
-        if msg == WM_CHAR && ours {
-            return LRESULT(0);
+        '\u{1b}' => {
+            save_note(day, &BEFORE.take());
+            EDITING.set(None);
+            return true;
         }
-        DefSubclassProc(edit, msg, wp, lp)
-    }
-}
-
-unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if msg == WM_DESTROY {
-        EDITOR.set(0);
-    }
-    unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
-}
-
-fn open_editor(owner: HWND, day: i64) -> Result<()> {
-    unsafe {
-        if EDITOR.get() != 0 {
-            let _ = DestroyWindow(HWND(EDITOR.get() as *mut _));
+        '\u{8}' => {
+            note.pop();
         }
-        OWNER.set(owner.0 as isize);
-        EDITING.set(day);
-
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(editor_proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("BelovynNote"),
-            ..Default::default()
-        };
-        RegisterClassW(&class);
-
-        let (_, m, d) = from_days(day);
-        let title = HSTRING::from(format!("Note for {d} {}", MONTHS[m as usize - 1]));
-        let scale = GetDpiForWindow(owner) as f32 / 96.0;
-        let px = |v: f32| (v * scale).round() as i32;
-        let window = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class.lpszClassName,
-            &title,
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
-            (GetSystemMetrics(SM_CXSCREEN) - px(320.0)) / 2,
-            px(270.0),
-            px(320.0),
-            px(72.0),
-            Some(owner),
-            None,
-            Some(instance),
-            None,
-        )?;
-        EDITOR.set(window.0 as isize);
-
-        let mut area = RECT::default();
-        GetClientRect(window, &mut area)?;
-        let old = NOTES.with_borrow(|n| n.get(&day).cloned().unwrap_or_default());
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            &HSTRING::from(old),
-            WINDOW_STYLE(ES_AUTOHSCROLL as u32) | WS_CHILD | WS_VISIBLE | WS_BORDER,
-            px(8.0),
-            px(6.0),
-            area.right - px(16.0),
-            area.bottom - px(12.0),
-            Some(window),
-            None,
-            Some(instance),
-            None,
-        )?;
-        let font = GetStockObject(DEFAULT_GUI_FONT);
-        SendMessageW(
-            edit,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-        SendMessageW(edit, EM_SETLIMITTEXT, Some(WPARAM(40)), Some(LPARAM(0)));
-        let _ = SetWindowSubclass(edit, Some(input_proc), 1, 0);
-        let _ = SetForegroundWindow(window);
-        let _ = SetFocus(Some(edit));
+        // Ctrl+Backspace removes a word
+        '\u{7f}' => {
+            let cut = note.trim_end().rfind(' ').map_or(0, |i| i + 1);
+            note.truncate(cut);
+        }
+        // Ctrl+V
+        '\u{16}' => {
+            let pasted = crate::clipboard::read_text().unwrap_or_default();
+            let room = NOTE_MAX.saturating_sub(note.chars().count());
+            note.extend(
+                pasted
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .take(room),
+            );
+        }
+        c if !c.is_control() && note.chars().count() < NOTE_MAX => note.push(c),
+        _ => return false,
     }
-    Ok(())
+    save_note(day, &note);
+    true
 }
 
 // Civil date <-> day number (Howard Hinnant's algorithm)
@@ -378,13 +319,16 @@ fn cells() -> Vec<Day> {
 }
 
 pub fn scroll(down: bool) {
+    finish();
     let (year, month) = view();
     let total = year * 12 + month - 1 + if down { 1 } else { -1 };
     VIEW.set(Some((total.div_euclid(12), total.rem_euclid(12) + 1)));
 }
 
-fn cell_width(width: f32) -> f32 {
-    (width - PAD - GRID) / 7.0
+fn select(day: i64) {
+    let (y, m, _) = from_days(day);
+    SELECTED.set(Some(day));
+    VIEW.set(Some((y, m)));
 }
 
 // True when the Today button has somewhere to take you
@@ -392,6 +336,106 @@ fn away() -> bool {
     let today = today();
     let (y, m, _) = from_days(today);
     SELECTED.get().is_some_and(|d| d != today) || view() != (y, m)
+}
+
+fn next_holiday(cells: &[Day], after: i64) -> Option<Day> {
+    cells
+        .iter()
+        .find(|d| d.number > after && d.holiday.is_some())
+        .copied()
+}
+
+fn gliding() -> f32 {
+    let ms = if crate::prefs::read(|p| p.animations) {
+        GLIDE_MS
+    } else {
+        1.0
+    };
+    GLIDE
+        .get()
+        .2
+        .map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
+}
+
+pub fn animating() -> bool {
+    gliding() < 1.0
+}
+
+// Where the blob is right now, as two spots it stretches between
+fn blob(goal: Option<(f32, f32)>, month: (i64, i64)) -> Option<[(f32, f32); 2]> {
+    let goal = goal?;
+    let (from, to, _) = GLIDE.get();
+    if SHOWN.replace(month) != month {
+        GLIDE.set((goal, goal, None)); // a new month: no flying across pages
+    } else if to != goal {
+        GLIDE.set((from_now(from, to), goal, Some(Instant::now())));
+    }
+    let (from, to, _) = GLIDE.get();
+    let t = gliding();
+    // the front runs ahead and the tail catches up, like jelly
+    let front = 1.0 - (1.0 - t).powi(4);
+    let tail = t * t * (3.0 - 2.0 * t);
+    let at = |p: f32| (from.0 + (to.0 - from.0) * p, from.1 + (to.1 - from.1) * p);
+    Some([at(front), at(tail)])
+}
+
+// The middle of the blob, so a quick second click starts from there
+fn from_now(from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
+    let t = gliding();
+    let p = 1.0 - (1.0 - t).powi(3);
+    (from.0 + (to.0 - from.0) * p, from.1 + (to.1 - from.1) * p)
+}
+
+// "Today", "in 3 days", "2 days ago"
+fn relative(days: i64) -> String {
+    match days {
+        0 => "Today".into(),
+        1 => "Tomorrow".into(),
+        -1 => "Yesterday".into(),
+        d if d > 0 => format!("in {d} days"),
+        d => format!("{} days ago", -d),
+    }
+}
+
+// The note wraps inside its box, with a caret at the end while typing
+fn paragraph(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    format: &IDWriteTextFormat,
+    note: &str,
+    [left, top, right, bottom]: [f32; 4],
+    caret: bool,
+    alpha: f32,
+) -> Result<()> {
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let text = utf16(note);
+        let layout = factory.CreateTextLayout(&text, format, right - left, bottom - top)?;
+        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+        brush.SetColor(&rgba(INK, alpha));
+        target.DrawTextLayout(
+            Vector2 { X: left, Y: top },
+            &layout,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+        if caret {
+            let (mut x, mut y) = (0.0, 0.0);
+            let mut metrics = DWRITE_HIT_TEST_METRICS::default();
+            layout.HitTestTextPosition(text.len() as u32, false, &mut x, &mut y, &mut metrics)?;
+            brush.SetColor(&rgba(PINK, alpha));
+            let bar = rounded(
+                left + x + 1.0,
+                top + y + 3.0,
+                2.0,
+                metrics.height - 6.0,
+                1.0,
+            );
+            target.FillRoundedRectangle(&bar, brush);
+        }
+    }
+    Ok(())
 }
 
 pub fn draw(
@@ -422,246 +466,309 @@ pub fn draw(
         brush.SetColor(&rgba(color, a * alpha));
         target.FillRoundedRectangle(&rounded(x, y, w, h, r), brush);
     };
-    let circle = |x: f32, y: f32, r: f32, color: u32, a: f32, fill: bool| unsafe {
-        brush.SetColor(&rgba(color, a * alpha));
-        let shape = D2D1_ELLIPSE {
-            point: Vector2 { X: x, Y: y },
-            radiusX: r,
-            radiusY: r,
-        };
-        if fill {
-            target.FillEllipse(&shape, brush);
-        } else {
-            target.DrawEllipse(&shape, brush, 1.2, None);
-        }
+    // a soft round button that lights up under the cursor
+    let button = |rect: [f32; 4], color: u32, a: f32| {
+        let hot = fx::zone(rect);
+        let [x, y, w, h] = hot.rect;
+        panel(x, y, w, h, h / 2.0, color, a);
+        hot.glow(target, brush, h / 2.0, alpha);
     };
 
     let cells = cells();
     let today = today();
     let selected = SELECTED.get().unwrap_or(today);
     let (year, month) = view();
-    let right = width - PAD;
 
-    // left card: the selected day
-    let (sy, sm, sd) = from_days(selected);
-    let (left, side) = (PAD + 14.0, GRID - 24.0);
-    panel(PAD, 88.0, GRID - PAD - 14.0, 164.0, 16.0, 0xffffff, 0.05);
+    // ---- month header ----
+    let grid_right = PAD + GRID_W;
+    let title = format!("{} {year}", MONTHS[month as usize - 1]);
     text(
-        DAYS[weekday(selected) as usize],
-        &fonts.date,
-        ACCENT,
-        [left, 96.0, side, 112.0],
+        &title,
+        &fonts.time,
+        INK,
+        [PAD + 8.0, HEAD, grid_right - 130.0, HEAD + 20.0],
     );
+    if away() {
+        let x = grid_right - 108.0;
+        button([x, HEAD, 52.0, 20.0], ACCENT, 0.16);
+        text(
+            "Today",
+            &fonts.body,
+            ACCENT,
+            [x, HEAD, x + 52.0, HEAD + 19.0],
+        );
+    }
+    for (x, arrow) in [(grid_right - 48.0, "‹"), (grid_right - 22.0, "›")] {
+        button([x, HEAD, 20.0, 20.0], 0xffffff, 0.06);
+        text(
+            arrow,
+            &fonts.body,
+            INK,
+            [x, HEAD - 1.0, x + 20.0, HEAD + 19.0],
+        );
+    }
+
+    let w = GRID_W / 7.0;
+    for column in 0..7 {
+        let weekday = (column + week_start() as usize) % 7;
+        let color = if weekday == 0 { RED } else { MUTED };
+        let x = PAD + w * column as f32;
+        text(
+            &DAYS[weekday][..3],
+            &fonts.mini_label,
+            color,
+            [x, DOW, x + w, ROWS_TOP - 2.0],
+        );
+    }
+
+    // ---- hover, then the blob, then numbers on top ----
+    let spot = |i: usize| ((i % 7) as f32, (i / 7) as f32);
+    let center =
+        |(column, row): (f32, f32)| (PAD + w * (column + 0.5), ROWS_TOP + ROW * (row + 0.5));
+    for i in 0..cells.len() {
+        let (cx, cy) = center(spot(i));
+        let hot = fx::zone([cx - 18.0, cy - 10.0, 36.0, 20.0]);
+        let [x, y, hw, hh] = hot.rect;
+        panel(x, y, hw, hh, hh / 2.0, 0xffffff, 0.09 * hot.amount);
+    }
+
+    let goal = cells.iter().position(|d| d.number == selected).map(spot);
+    let spots = blob(goal, (year, month));
+    let area = spots.map(|[a, b]| {
+        let (a, b) = (center(a), center(b));
+        [
+            a.0.min(b.0) - 18.0,
+            a.1.min(b.1) - 10.0,
+            a.0.max(b.0) + 18.0,
+            a.1.max(b.1) + 10.0,
+        ]
+    });
+    if let Some([left, top, right, bottom]) = area {
+        let shape = |grow: f32| {
+            rounded(
+                left - grow,
+                top - grow,
+                right - left + grow * 2.0,
+                bottom - top + grow * 2.0,
+                10.0 + grow,
+            )
+        };
+        unsafe {
+            // glow around it
+            for grow in [5.0, 2.5] {
+                brush.SetColor(&rgba(ACCENT, 0.10 * alpha));
+                target.FillRoundedRectangle(&shape(grow), brush);
+            }
+            let stop = |position, color| D2D1_GRADIENT_STOP {
+                position,
+                color: rgba(color, alpha),
+            };
+            let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                startPoint: Vector2 { X: left, Y: top },
+                endPoint: Vector2 {
+                    X: right,
+                    Y: bottom,
+                },
+            };
+            let gradient = target
+                .CreateGradientStopCollection(
+                    &[stop(0.0, ACCENT), stop(1.0, PINK)],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .and_then(|stops| target.CreateLinearGradientBrush(&ends, None, &stops));
+            if let Ok(gradient) = gradient {
+                target.FillRoundedRectangle(&shape(0.0), &gradient);
+            }
+        }
+    }
+
+    for (i, day) in cells.iter().enumerate() {
+        let (cx, cy) = center(spot(i));
+        let covered = area.is_some_and(|[l, t, r, b]| (l..r).contains(&cx) && (t..b).contains(&cy));
+        let sunday = weekday(day.number) == 0;
+        let color = if covered {
+            DARK
+        } else if day.outside {
+            FAINT
+        } else if day.holiday.is_some() || sunday {
+            RED
+        } else if day.number == today {
+            ACCENT
+        } else {
+            INK
+        };
+        let format = if day.number == today || covered {
+            &fonts.time
+        } else {
+            &fonts.body
+        };
+        let half = if day.number == today || covered {
+            // time is left aligned, so center it by hand
+            if day.day < 10 { 4.0 } else { 8.0 }
+        } else {
+            w / 2.0
+        };
+        text(
+            &day.day.to_string(),
+            format,
+            color,
+            [cx - half, cy - 11.0, cx + half + 6.0, cy + 9.0],
+        );
+
+        // today keeps a little underline, a note gets an amber dot
+        if day.number == today && !covered {
+            panel(cx - 6.0, cy + 8.0, 12.0, 2.5, 1.25, ACCENT, 1.0);
+        }
+        if !note_of(day.number).is_empty() {
+            panel(cx + 11.0, cy - 8.0, 5.0, 5.0, 2.5, AMBER, 1.0);
+        }
+    }
+
+    // ---- the chosen day ----
+    let right = width - PAD;
+    let (left, inner) = (CARD + 14.0, right - 14.0);
+    panel(CARD, HEAD, right - CARD, 160.0, 18.0, 0xffffff, 0.045);
+
+    let (sy, sm, sd) = from_days(selected);
     text(
         &sd.to_string(),
         &fonts.hero,
-        0xffffff,
-        [left, 111.0, side, 143.0],
+        INK,
+        [left, 94.0, left + 40.0, 130.0],
+    );
+    text(
+        DAYS[weekday(selected) as usize],
+        &fonts.time,
+        ACCENT,
+        [left + 44.0, 96.0, inner, 114.0],
     );
     let month_year = format!("{} {sy}", MONTHS[sm as usize - 1]);
     text(
         &month_year,
         &fonts.date,
-        0x9a96a3,
-        [left, 143.0, side, 159.0],
+        MUTED,
+        [left + 44.0, 112.0, inner, 127.0],
     );
-    panel(left, 166.0, side - left, 1.0, 0.0, 0xffffff, 0.08);
 
-    let current = cells
-        .iter()
-        .find(|d| d.number == selected && d.holiday.is_some());
+    let chip = inner - 68.0;
+    panel(chip, 98.0, 68.0, 18.0, 9.0, ACCENT, 0.14);
+    text(
+        &relative(selected - today),
+        &fonts.mini_label,
+        ACCENT,
+        [chip, 98.0, inner, 115.0],
+    );
 
-    if let Some(note) = NOTES.with_borrow(|n| n.get(&selected).cloned()) {
-        let (first, second) = two_lines(&note);
-        // the holiday keeps its place above the note
-        let (title, color) = match current.and_then(|d| d.holiday) {
-            Some(name) => (name, RED),
-            None => ("Note", AMBER),
-        };
-        text(title, &fonts.date, color, [left, 171.0, side, 186.0]);
-        text(first, &fonts.label, 0xffffff, [left, 186.0, side, 204.0]);
-        text(second, &fonts.label, 0xffffff, [left, 202.0, side, 220.0]);
+    let note = note_of(selected);
+    let typing = EDITING.get() == Some(selected);
 
-        // delete button
-        let hot = fx::zone([side - 20.0, 96.0, 20.0, 20.0]);
-        circle(
-            side - 10.0,
-            106.0,
-            hot.rect[2] / 2.0,
-            RED,
-            0.12 + 0.18 * hot.amount,
-            true,
-        );
+    if !note.is_empty() {
+        let x = chip - 26.0;
+        button([x, 97.0, 20.0, 20.0], RED, 0.14);
         text(
             "\u{E74D}",
             &fonts.icon_centered,
             RED,
-            [side - 20.0, 96.0, side, 116.0],
+            [x, 97.0, x + 20.0, 117.0],
         );
+    }
+
+    let holiday = cells
+        .iter()
+        .find(|d| d.number == selected)
+        .and_then(|d| d.holiday);
+    let mut top = 134.0;
+    if let Some(name) = holiday {
+        panel(left, 137.0, 6.0, 6.0, 3.0, RED, 1.0);
+        text(name, &fonts.date, RED, [left + 11.0, 132.0, inner, 148.0]);
+        top = 152.0;
+    }
+
+    // the note box: click it and type
+    let hot = fx::zone([CARD + 8.0, top, right - CARD - 16.0, 224.0 - top]);
+    let [x, y, bw, bh] = hot.rect;
+    if typing {
+        panel(x, y, bw, bh, 12.0, PINK, 0.10);
     } else {
-        let next = cells
-            .iter()
-            .find(|d| d.number > selected && d.holiday.is_some());
-        if let Some(day) = current.or(next) {
-            let title = if current.is_some() {
-                "Holiday"
-            } else {
-                "Coming up"
-            };
-            let (_, m, d) = from_days(day.number);
-            let name = day.holiday.unwrap_or_default();
-            let date = format!("{d} {}", MONTHS[m as usize - 1]);
-            text(title, &fonts.date, 0x9a96a3, [left, 171.0, side, 186.0]);
-            text(name, &fonts.label, RED, [left, 186.0, side, 204.0]);
-            text(&date, &fonts.date, 0x9a96a3, [left, 203.0, side, 218.0]);
-        }
+        panel(x, y, bw, bh, 12.0, 0xffffff, 0.05 + 0.05 * hot.amount);
     }
-
-    // bottom buttons
-    let back = away();
-    let mid = (left + side) / 2.0;
-    let end = if back { mid - 3.0 } else { side };
-    let label = if NOTES.with_borrow(|n| n.contains_key(&selected)) {
-        "Edit"
-    } else {
-        "+ Note"
-    };
-    let hot = fx::zone([left, 224.0, end - left, 20.0]);
-    let [x, y, w, h] = hot.rect;
-    panel(x, y, w, h, 10.0, ACCENT, 0.16);
-    hot.glow(target, brush, 10.0, alpha);
-    text(label, &fonts.body, ACCENT, [left, 224.0, end, 244.0]);
-    if back {
-        let hot = fx::zone([mid + 3.0, 224.0, side - mid - 3.0, 20.0]);
-        let [x, y, w, h] = hot.rect;
-        panel(x, y, w, h, 10.0, 0xffffff, 0.07);
-        hot.glow(target, brush, 10.0, alpha);
+    let body = [left, top + 5.0, inner, 222.0];
+    if note.is_empty() && !typing {
         text(
-            "Today",
-            &fonts.body,
-            0xffffff,
-            [mid + 3.0, 224.0, side, 244.0],
-        );
-    }
-
-    // header: month title and arrow buttons
-    let title = format!("{} {year}", MONTHS[month as usize - 1]);
-    text(
-        &title,
-        &fonts.time,
-        0xffffff,
-        [GRID + 10.0, HEAD, right - 60.0, DOW],
-    );
-    for (x, arrow) in [(right - 38.0, "‹"), (right - 11.0, "›")] {
-        let hot = fx::zone([x - 10.0, 86.0, 20.0, 20.0]);
-        circle(
-            x,
-            96.0,
-            hot.rect[2] / 2.0,
-            0xffffff,
-            0.07 + 0.14 * hot.amount,
-            true,
+            "\u{E70F}",
+            &fonts.icon,
+            MUTED,
+            [left, top + 9.0, left + 14.0, top + 25.0],
         );
         text(
-            arrow,
-            &fonts.body,
-            0xffffff,
-            [x - 10.0, 85.0, x + 10.0, 105.0],
+            "Write something for this day",
+            &fonts.date,
+            MUTED,
+            [left + 20.0, top + 8.0, inner, top + 26.0],
         );
+    } else if let Err(e) = paragraph(target, brush, &fonts.label, &note, body, typing, alpha) {
+        eprintln!("note draw failed: {e}");
     }
 
-    let w = cell_width(width);
-    for column in 0..7 {
-        let name = DAYS[(column + week_start() as usize) % 7][..3].to_uppercase();
-        let x = GRID + w * column as f32;
-        text(
-            &name,
-            &fonts.mini_label,
-            0x77737f,
-            [x, DOW, x + w, ROWS_TOP],
-        );
-    }
-
-    for (i, day) in cells.iter().enumerate() {
-        let x = GRID + w * (i % 7) as f32;
-        let y = ROWS_TOP + ROW * (i / 7) as f32;
-        let center = x + w / 2.0;
-        let noted = NOTES.with_borrow(|n| n.contains_key(&day.number));
-
-        let hot = fx::zone([center - 11.0, y, 22.0, 22.0]);
-        let [hx, hy, hw, hh] = hot.rect;
-        if noted {
-            panel(hx, hy, hw, hh, hw / 2.0, AMBER, 0.18);
-        }
-        hot.glow(target, brush, hw / 2.0, alpha);
-
-        if day.number == today {
-            circle(center, y + ROW / 2.0, 10.5, ACCENT, 1.0, true);
-        } else if day.number == selected {
-            circle(center, y + ROW / 2.0, 10.0, ACCENT, 1.0, false);
-        }
-        let color = if day.number == today {
-            0x1e1b24
-        } else if noted {
-            AMBER
-        } else if day.outside {
-            0x55515c
-        } else if day.holiday.is_some() || weekday(day.number) == 0 {
-            RED
-        } else {
-            0xe8e6ee
-        };
-        text(
-            &day.day.to_string(),
-            &fonts.body,
-            color,
-            [x, y, x + w, y + ROW],
-        );
-
-        if noted && day.number == today {
-            // today is already filled, so the note shows as an outer ring
-            circle(center, y + ROW / 2.0, 12.0, AMBER, 1.0, false);
-        } else if !noted && day.holiday.is_some() && !day.outside && day.number != today {
-            circle(center, y + ROW - 2.5, 1.4, RED, 1.0, true);
-        }
+    // footer: key hints while typing, otherwise the next holiday
+    let footer = [left, 228.0, inner, 244.0];
+    if typing {
+        text("Enter to save  ·  Esc to undo", &fonts.date, PINK, footer);
+    } else if let Some(day) = next_holiday(&cells, selected) {
+        let name = day.holiday.unwrap_or_default();
+        let hot = fx::zone([CARD + 8.0, 227.0, right - CARD - 16.0, 18.0]);
+        hot.glow(target, brush, 9.0, alpha);
+        let line = format!("Next: {name}  ·  {}", relative(day.number - today));
+        text(&line, &fonts.date, MUTED, footer);
     }
 }
 
-pub fn click(hwnd: HWND, lp: LPARAM, scale: f32, width: f32) {
+pub fn click(lp: LPARAM, scale: f32, width: f32) {
     let x = f32::from(lp.0 as i16) / scale;
     let y = f32::from((lp.0 >> 16) as i16) / scale;
     let right = width - PAD;
+    let grid_right = PAD + GRID_W;
+    let selected = SELECTED.get().unwrap_or_else(today);
+    let inside =
+        |l: f32, t: f32, w: f32, h: f32| (l..l + w).contains(&x) && (t..t + h).contains(&y);
 
-    if x < GRID {
-        let day = SELECTED.get().unwrap_or_else(today);
-        if y >= 222.0 {
-            let back = away();
-            let mid = (PAD + 14.0 + GRID - 24.0) / 2.0;
-            if back && x >= mid {
-                VIEW.set(None);
-                SELECTED.set(None);
-            } else if let Err(e) = open_editor(hwnd, day) {
-                eprintln!("note editor failed: {e}");
-            }
-        } else if (96.0..116.0).contains(&y) && (GRID - 44.0..GRID - 24.0).contains(&x) {
-            // trash button, does nothing on days without a note
-            save_note(day, "");
+    // the note box starts typing, everything else ends it
+    let holiday = cells()
+        .iter()
+        .any(|d| d.number == selected && d.holiday.is_some());
+    let top = if holiday { 152.0 } else { 134.0 };
+    if inside(CARD + 8.0, top, right - CARD - 16.0, 224.0 - top) {
+        if !editing() {
+            start_editing(selected);
         }
-    } else if (HEAD..DOW).contains(&y) {
-        // month arrows
-        if (right - 50.0..right - 25.0).contains(&x) {
-            scroll(false);
-        } else if x >= right - 25.0 {
-            scroll(true);
-        }
-    } else if y >= ROWS_TOP && x < right {
-        // dates
-        let column = ((x - GRID) / cell_width(width)) as usize;
+        return;
+    }
+    let was_editing = editing();
+    finish();
+
+    if inside(right - 108.0, 97.0, 20.0, 20.0) && !note_of(selected).is_empty() {
+        save_note(selected, ""); // trash
+    } else if away() && inside(grid_right - 108.0, HEAD, 52.0, 20.0) {
+        VIEW.set(None);
+        SELECTED.set(None);
+    } else if inside(grid_right - 48.0, HEAD, 20.0, 20.0) {
+        scroll(false);
+    } else if inside(grid_right - 22.0, HEAD, 20.0, 20.0) {
+        scroll(true);
+    } else if inside(PAD, ROWS_TOP, GRID_W, ROW * 6.0) {
+        let column = ((x - PAD) / (GRID_W / 7.0)) as usize;
         let row = ((y - ROWS_TOP) / ROW) as usize;
-        if let Some(day) = cells().get(row * 7 + column).filter(|_| column < 7) {
-            SELECTED.set(Some(day.number));
-            let (y, m, _) = from_days(day.number);
-            VIEW.set(Some((y, m)));
+        if let Some(day) = cells().get(row * 7 + column) {
+            // clicking the chosen day again starts writing
+            if day.number == selected && !was_editing {
+                start_editing(selected);
+            }
+            select(day.number);
+        }
+    } else if inside(CARD + 8.0, 227.0, right - CARD - 16.0, 18.0) {
+        if let Some(day) = next_holiday(&cells(), selected) {
+            select(day.number);
         }
     }
 }

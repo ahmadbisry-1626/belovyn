@@ -33,6 +33,7 @@ dependencies = [
  "sysinfo",
  "ureq",
  "windows",
+ "windows-core",
  "windows-numerics",
  "winreg",
  "winresource",

@@ -4,6 +4,7 @@ mod banners;
 mod calculator;
 mod calendar;
 mod clipboard;
+mod dragdrop;
 mod draw;
 mod eyedropper;
 mod eyes;
@@ -35,11 +36,7 @@ use windows::{
         Foundation::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::WM_MOUSELEAVE,
-            HiDpi::*,
-            Input::KeyboardAndMouse::*,
-            Shell::{DragAcceptFiles, HDROP},
-            WindowsAndMessaging::*,
+            Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
         },
     },
     core::{Result, w},
@@ -104,6 +101,7 @@ struct App {
     open: Tween, // 0 = notch, 1 = expanded
     pill: Tween, // position of the tab highlight
     look: Tween, // how far the eyes glance sideways
+    wide: Tween, // 1 = the panel is stretched for the Calendar
     tab: usize,
     hover: Option<usize>,
     blink: Option<Instant>,
@@ -131,11 +129,34 @@ fn schedule_clock(hwnd: HWND) {
 
 impl App {
     fn typing(&self, hwnd: HWND) -> bool {
-        self.tab == 0 && self.open.to > 0.0 && tools::typing() && unsafe { GetFocus() } == hwnd
+        let wants_keys = match self.tab {
+            0 => tools::typing(),
+            4 => calendar::editing(),
+            _ => false,
+        };
+        wants_keys && self.open.to > 0.0 && unsafe { GetFocus() } == hwnd
+    }
+
+    fn width(&self) -> f32 {
+        draw::width(self.open.value, self.wide.value)
+    }
+
+    fn set_tab(&mut self, hwnd: HWND, tab: usize) {
+        calendar::finish();
+        self.tab = tab;
+        self.pill.go(tab as f32);
+        let wide = if tab == 3 || tab == 4 { 1.0 } else { 0.0 };
+        if self.wide.to != wide {
+            self.wide.go(wide);
+        }
+        animate(hwnd);
     }
     fn set_open(&mut self, hwnd: HWND, to: f32) {
         if self.open.to == to {
             return;
+        }
+        if to == 0.0 {
+            calendar::finish();
         }
         self.open.go(to);
         animate(hwnd);
@@ -158,7 +179,7 @@ impl App {
         let scale = self.canvas.scale();
         let x = f32::from(lp.0 as i16) / scale;
         let y = f32::from((lp.0 >> 16) as i16) / scale;
-        ui::tab_at(x, y, draw::width(self.open.value))
+        ui::tab_at(x, y, self.width())
     }
 
     fn set_hover(&mut self, hwnd: HWND, hover: Option<usize>) {
@@ -172,6 +193,7 @@ impl App {
     fn frame(&mut self, hwnd: HWND) {
         self.open.step(OPEN_MS, overshoot);
         self.pill.step(TAB_MS, ease_out);
+        self.wide.step(TAB_MS, ease_out);
         self.look.step(LOOK_MS, ease_out);
 
         if self
@@ -183,10 +205,15 @@ impl App {
 
         self.render(hwnd);
 
-        let tweening = [&self.open, &self.pill, &self.look]
+        let tweening = [&self.open, &self.pill, &self.wide, &self.look]
             .iter()
             .any(|t| t.start.is_some());
-        let moving = tweening || notch::animating() || lyrics_view::animating() || fx::animating();
+        let moving = tweening
+            || notch::animating()
+            || lyrics_view::animating()
+            || calendar::animating()
+            || (self.open.value > 0.0 && self.tab == 3 && shelf::animating())
+            || fx::animating();
 
         if !moving && self.blink.is_none() {
             unsafe {
@@ -204,19 +231,24 @@ impl App {
             eye,
             look: self.look.value,
             pill: self.pill.value,
+            wide: self.wide.value,
             tab: self.tab,
             hover: self.hover,
         };
         if let Err(e) = self.canvas.render(hwnd, &view) {
             eprintln!("render failed: {e}");
         }
-        if lyrics_view::animating() || fx::animating() {
-            animate(hwnd);
+        if lyrics_view::animating()
+            || calendar::animating()
+            || (view.open > 0.0 && view.tab == 3 && shelf::animating())
+            || fx::animating()
+        {
+            // the wave keeps moving while music plays on the Media tab
+            let wave = view.open > 0.0
+                && view.tab == 1
+                && media::now().as_ref().is_some_and(|t| t.playing);
+            fx::keep_alive(hwnd, wave);
         }
-        // the wave keeps moving while music plays on the Media tab
-        let wave =
-            view.open > 0.0 && view.tab == 1 && media::now().as_ref().is_some_and(|t| t.playing);
-        fx::keep_alive(hwnd, wave);
     }
 }
 
@@ -253,7 +285,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             // wp & 1: the left button is held, so this is a drag
             if wp.0 & 1 != 0
                 && app.tab == 1
-                && media_page::drag(lp, app.canvas.scale(), draw::width(app.open.value))
+                && media_page::drag(lp, app.canvas.scale(), app.width())
             {
                 app.render(hwnd);
             }
@@ -261,7 +293,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_LBUTTONDOWN => with_app(|app| {
             if app.tab == 1
                 && app.open.value >= 0.9
-                && media_page::press(lp, app.canvas.scale(), draw::width(app.open.value))
+                && media_page::press(lp, app.canvas.scale(), app.width())
             {
                 app.render(hwnd);
             }
@@ -275,12 +307,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_CHAR => with_app(|app| {
             let typed = char::from_u32(wp.0 as u32);
-            if app.typing(hwnd) && typed.is_some_and(calculator::key) {
+            let handle = if app.tab == 4 {
+                calendar::key
+            } else {
+                calculator::key
+            };
+            if app.typing(hwnd) && typed.is_some_and(handle) {
                 app.render(hwnd);
             }
         }),
         // clicked somewhere else while typing: close the panel
         WM_KILLFOCUS => with_app(|app| {
+            calendar::finish();
             let (mut cursor, mut area) = (POINT::default(), RECT::default());
             unsafe {
                 let _ = GetCursorPos(&mut cursor);
@@ -298,20 +336,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 f32::from(lp.0 as i16) / scale,
                 f32::from((lp.0 >> 16) as i16) / scale,
             );
-            if app.open.value >= 0.9 && ui::gear_at(x, y, draw::width(app.open.value)) {
+            if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
                 settings::open();
             } else if let Some(tab) = app.tab_at(lp) {
-                app.tab = tab;
-                app.pill.go(tab as f32);
-                animate(hwnd);
+                app.set_tab(hwnd, tab);
             } else if app.tab == 1 && app.open.value >= 0.9 {
-                media_page::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                media_page::click(lp, app.canvas.scale(), app.width());
                 app.render(hwnd);
             } else if app.tab == 2 && app.open.value >= 0.9 {
-                notif_page::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                notif_page::click(lp, app.canvas.scale(), app.width());
                 app.render(hwnd);
             } else if app.tab == 0 && app.open.value >= 0.9 {
-                tools::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                tools::click(lp, app.canvas.scale(), app.width());
                 // the island never takes focus by itself, so ask for the keyboard
                 if tools::typing() {
                     unsafe {
@@ -321,35 +357,43 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 app.render(hwnd);
             } else if app.tab == 3 && app.open.value >= 0.9 {
-                shelf::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                shelf::click(lp, app.canvas.scale(), app.width());
                 app.render(hwnd);
             } else if app.tab == 4 && app.open.value >= 0.9 {
-                calendar::click(hwnd, lp, app.canvas.scale(), draw::width(app.open.value));
+                calendar::click(lp, app.canvas.scale(), app.width());
+                if calendar::editing() {
+                    unsafe {
+                        let _ = SetForegroundWindow(hwnd);
+                        let _ = SetFocus(Some(hwnd));
+                    }
+                }
                 app.render(hwnd);
             } else if app.tab == 5 && app.open.value >= 0.9 {
-                weather::click(lp, app.canvas.scale(), draw::width(app.open.value));
+                weather::click(lp, app.canvas.scale(), app.width());
                 app.render(hwnd);
             }
         }),
 
-        // files dropped on the island: pin them and show the Shelf
-        WM_DROPFILES => {
-            shelf::add(HDROP(wp.0 as *mut _));
-            with_app(|app| {
-                app.tab = 3;
-                app.pill.go(3.0);
-                app.set_open(hwnd, 1.0);
-                track_leave(hwnd);
-                animate(hwnd);
-                app.render(hwnd);
-            });
-        }
+        // files dragged over the island: open on the Shelf right away
+        dragdrop::WM_DRAG => with_app(|app| {
+            match wp.0 {
+                dragdrop::ENTER => {
+                    system::stop_hover(hwnd);
+                    if app.tab != 3 {
+                        app.set_tab(hwnd, 3);
+                    }
+                    app.set_open(hwnd, 1.0);
+                }
+                dragdrop::LEAVE => app.set_open(hwnd, 0.0),
+                _ => track_leave(hwnd), // dropped: stay open until the cursor leaves
+            }
+            animate(hwnd);
+            app.render(hwnd);
+        }),
         // song changed, or the next lyric line is due
-        media::WM_MEDIA
-        | notifs::WM_NOTIF
-        | notes::WM_NOTES
-        | weather::WM_WEATHER
-        | calendar::WM_NOTE => with_app(|app| app.render(hwnd)),
+        media::WM_MEDIA | notifs::WM_NOTIF | notes::WM_NOTES | weather::WM_WEATHER => {
+            with_app(|app| app.render(hwnd))
+        }
         WM_MOUSEWHEEL => with_app(|app| {
             if app.open.value >= 0.9 {
                 let down = ((wp.0 >> 16) as i16) < 0;
@@ -478,6 +522,7 @@ fn main() -> Result<()> {
             open: Tween::ZERO,
             pill: Tween::ZERO,
             look: Tween::ZERO,
+            wide: Tween::ZERO,
             tab: 0,
             hover: None,
             blink: None,
@@ -490,7 +535,7 @@ fn main() -> Result<()> {
         notes::start(hwnd);
         shelf::start();
         weather::start(hwnd);
-        DragAcceptFiles(hwnd, true);
+        dragdrop::register(hwnd)?;
         eyedropper::init(hwnd);
         banners::apply();
         notifs::start(hwnd);

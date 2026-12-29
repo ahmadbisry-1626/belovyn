@@ -240,6 +240,22 @@ fn read_entry() -> Option<String> {
     }
 }
 
+// Plain text on the clipboard, for pasting into the island
+pub fn read_text() -> Option<String> {
+    let data = unsafe {
+        OpenClipboard(Some(window())).ok()?;
+        let data = bytes(CF_UNICODETEXT);
+        let _ = CloseClipboard();
+        data?
+    };
+    let units: Vec<u16> = data
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&c| c != 0)
+        .collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
 fn put(format: u32, bytes: &[u8]) {
     unsafe {
         if OpenClipboard(Some(window())).is_err() {
