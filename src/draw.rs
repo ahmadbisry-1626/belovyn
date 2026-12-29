@@ -25,6 +25,7 @@ pub fn width(open: f32, wide: f32) -> f32 {
 
 pub struct Canvas {
     target: ID2D1DCRenderTarget,
+    brush: ID2D1SolidColorBrush,
     fonts: ui::Fonts,
     dc: HDC,
     bitmap: HBITMAP,
@@ -42,8 +43,11 @@ impl Canvas {
                 },
                 ..Default::default()
             };
+            let target = factory.CreateDCRenderTarget(&props)?;
+            let brush = target.CreateSolidColorBrush(&rgba(0x1E1B24, 1.0), None)?;
             Ok(Self {
-                target: factory.CreateDCRenderTarget(&props)?,
+                target,
+                brush,
                 fonts: ui::Fonts::new()?,
                 dc: CreateCompatibleDC(None),
                 bitmap: HBITMAP::default(),
@@ -88,7 +92,11 @@ impl Canvas {
         let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
         self.resize(scale)?;
 
-        let notch = crate::notch::prepare(hwnd, &self.fonts);
+        let notch = if view.open >= 0.99 {
+            crate::notch::width()
+        } else {
+            crate::notch::prepare(hwnd, &self.fonts)
+        };
         let panel = PANEL.0 + (WIDE - PANEL.0) * view.wide;
         let w = (notch + (panel - notch) * view.open).clamp(NOTCH.0, MAX.0);
         let h = (NOTCH.1 + (PANEL.1 - NOTCH.1) * view.open).clamp(NOTCH.1, MAX.1);
@@ -113,12 +121,11 @@ impl Canvas {
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             // Cozy midnight plum panel base
-            let brush = self
-                .target
-                .CreateSolidColorBrush(&rgba(0x1E1B24, 1.0), None)?;
+            let brush = &self.brush;
+            brush.SetColor(&rgba(0x1E1B24, 1.0));
             let radius = RADIUS.min(h / 2.0);
             let body = ui::rounded(0.0, 0.0, w, h, radius);
-            self.target.FillRoundedRectangle(&body, &brush);
+            self.target.FillRoundedRectangle(&body, brush);
 
             let offset = crate::prefs::read(|p| p.top_offset);
             if offset == 0 {
@@ -128,27 +135,27 @@ impl Canvas {
                     right: w,
                     bottom: radius,
                 };
-                self.target.FillRectangle(&top, &brush);
+                self.target.FillRectangle(&top, brush);
             }
 
             // Subtle inner outline (lightweight, no shadow buffer needed)
             brush.SetColor(&rgba(0xD8BBFF, 0.14));
             let top = if offset == 0 { -radius } else { 0.5 };
             let border = ui::rounded(0.5, top, w - 1.0, h - 0.5 - top, radius);
-            self.target.DrawRoundedRectangle(&border, &brush, 1.0, None);
+            self.target.DrawRoundedRectangle(&border, brush, 1.0, None);
 
             crate::eyes::draw(
                 &self.target,
-                &brush,
+                brush,
                 (crate::notch::eyes_center(w, view.open), NOTCH.1 / 2.0 - 1.0),
                 (view.open, view.eye, view.look),
             );
 
-            crate::notch::draw(&self.target, &brush, &self.fonts, view.open, w);
+            crate::notch::draw(&self.target, brush, &self.fonts, view.open, w);
 
             let alpha = ((view.open - 0.6) / 0.4).clamp(0.0, 1.0);
             if alpha > 0.0 {
-                ui::panel(&self.target, &brush, &self.fonts, view, w, h, alpha);
+                ui::panel(&self.target, brush, &self.fonts, view, w, h, alpha);
             }
             self.target.EndDraw(None, None)?;
 

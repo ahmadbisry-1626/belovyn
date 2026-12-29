@@ -150,6 +150,7 @@ impl App {
             self.wide.go(wide);
         }
         animate(hwnd);
+        self.frame(hwnd);
     }
     fn set_open(&mut self, hwnd: HWND, to: f32) {
         if self.open.to == to {
@@ -267,7 +268,8 @@ fn track_leave(hwnd: HWND) {
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     // hover, press and cursor feedback for the whole island
-    if fx::mouse(hwnd, msg, lp) {
+    let fx_changed = fx::mouse(hwnd, msg, lp);
+    if fx_changed && msg != WM_LBUTTONUP {
         with_app(|app| app.render(hwnd));
     }
     match msg {
@@ -330,49 +332,63 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.set_open(hwnd, 0.0);
             }
         }),
-        WM_LBUTTONUP => with_app(|app| {
-            let scale = app.canvas.scale();
-            let (x, y) = (
-                f32::from(lp.0 as i16) / scale,
-                f32::from((lp.0 >> 16) as i16) / scale,
-            );
-            if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
-                settings::open();
-            } else if let Some(tab) = app.tab_at(lp) {
-                app.set_tab(hwnd, tab);
-            } else if app.tab == 1 && app.open.value >= 0.9 {
-                media_page::click(lp, app.canvas.scale(), app.width());
-                app.render(hwnd);
-            } else if app.tab == 2 && app.open.value >= 0.9 {
-                notif_page::click(lp, app.canvas.scale(), app.width());
-                app.render(hwnd);
-            } else if app.tab == 0 && app.open.value >= 0.9 {
-                tools::click(lp, app.canvas.scale(), app.width());
-                // the island never takes focus by itself, so ask for the keyboard
-                if tools::typing() {
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(hwnd));
+        WM_LBUTTONUP => {
+            let mut handled = false;
+            with_app(|app| {
+                let scale = app.canvas.scale();
+                let (x, y) = (
+                    f32::from(lp.0 as i16) / scale,
+                    f32::from((lp.0 >> 16) as i16) / scale,
+                );
+                if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
+                    settings::open();
+                    handled = true;
+                } else if let Some(tab) = app.tab_at(lp) {
+                    app.set_tab(hwnd, tab);
+                    handled = true;
+                } else if app.tab == 1 && app.open.value >= 0.9 {
+                    media_page::click(lp, app.canvas.scale(), app.width());
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.tab == 2 && app.open.value >= 0.9 {
+                    notif_page::click(lp, app.canvas.scale(), app.width());
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.tab == 0 && app.open.value >= 0.9 {
+                    tools::click(lp, app.canvas.scale(), app.width());
+                    // the island never takes focus by itself, so ask for the keyboard
+                    if tools::typing() {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                        }
                     }
-                }
-                app.render(hwnd);
-            } else if app.tab == 3 && app.open.value >= 0.9 {
-                shelf::click(lp, app.canvas.scale(), app.width());
-                app.render(hwnd);
-            } else if app.tab == 4 && app.open.value >= 0.9 {
-                calendar::click(lp, app.canvas.scale(), app.width());
-                if calendar::editing() {
-                    unsafe {
-                        let _ = SetForegroundWindow(hwnd);
-                        let _ = SetFocus(Some(hwnd));
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.tab == 3 && app.open.value >= 0.9 {
+                    shelf::click(lp, app.canvas.scale(), app.width());
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.tab == 4 && app.open.value >= 0.9 {
+                    calendar::click(lp, app.canvas.scale(), app.width());
+                    if calendar::editing() {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                        }
                     }
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.tab == 5 && app.open.value >= 0.9 {
+                    weather::click(lp, app.canvas.scale(), app.width());
+                    app.render(hwnd);
+                    handled = true;
                 }
-                app.render(hwnd);
-            } else if app.tab == 5 && app.open.value >= 0.9 {
-                weather::click(lp, app.canvas.scale(), app.width());
-                app.render(hwnd);
+            });
+            if fx_changed && !handled {
+                with_app(|app| app.render(hwnd));
             }
-        }),
+        }
 
         // files dragged over the island: open on the Shelf right away
         dragdrop::WM_DRAG => with_app(|app| {
@@ -390,6 +406,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             animate(hwnd);
             app.render(hwnd);
         }),
+        shelf::WM_SHELF => {
+            shelf::drain_icons();
+            with_app(|app| {
+                if app.tab == 3 && app.open.value > 0.0 {
+                    app.render(hwnd);
+                }
+            });
+        }
         // song changed, or the next lyric line is due
         media::WM_MEDIA | notifs::WM_NOTIF | notes::WM_NOTES | weather::WM_WEATHER => {
             with_app(|app| app.render(hwnd))
@@ -533,7 +557,7 @@ fn main() -> Result<()> {
         clipboard::start(hwnd);
         timers::start(hwnd);
         notes::start(hwnd);
-        shelf::start();
+        shelf::start(hwnd);
         weather::start(hwnd);
         dragdrop::register(hwnd)?;
         eyedropper::init(hwnd);

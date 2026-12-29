@@ -20,7 +20,14 @@ const CHROME: f32 = 107.0; // cover, eyes and padding around the text
 const RESIZE_MS: f32 = 350.0;
 
 // (from, to, started) of the collapsed width
-thread_local!(static SIZE: Cell<(f32, f32, Option<Instant>)> = const { Cell::new((IDLE, IDLE, None)) });
+thread_local! {
+    static SIZE: Cell<(f32, f32, Option<Instant>)> = const { Cell::new((IDLE, IDLE, None)) };
+    static MEASURED: std::cell::RefCell<(String, f32)> = const { std::cell::RefCell::new((String::new(), 0.0)) };
+}
+
+pub fn width() -> f32 {
+    current()
+}
 
 fn progress(start: Option<Instant>) -> f32 {
     let ms = if crate::prefs::read(|p| p.animations) {
@@ -51,6 +58,27 @@ struct Content {
     text: String,
     image: Option<Vec<u8>>,
     alert: bool,
+}
+
+fn content_text() -> Option<String> {
+    if let Some((item, _)) = notifs::state().alert() {
+        let text = if item.id != 0 && crate::prefs::read(|p| p.privacy) {
+            format!("{}: New notification", item.app)
+        } else if item.body.is_empty() {
+            item.title.clone()
+        } else {
+            format!(
+                "{}: {}",
+                item.title,
+                item.body.lines().next().unwrap_or_default()
+            )
+        };
+        return Some(text);
+    }
+    let guard = media::now();
+    let track = guard.as_ref().filter(|t| t.playing)?;
+    let lyric = lyrics::line(track).filter(|_| crate::prefs::read(|p| p.lyrics));
+    Some(lyric.unwrap_or_else(|| track.title.clone()))
 }
 
 fn content() -> Option<Content> {
@@ -85,20 +113,30 @@ fn content() -> Option<Content> {
 }
 
 fn measure(fonts: &Fonts, text: &str) -> f32 {
-    let measure = || unsafe {
-        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let layout = factory.CreateTextLayout(&utf16(text), &fonts.body, 2000.0, 45.0)?;
-        let mut metrics = DWRITE_TEXT_METRICS::default();
-        layout.GetMetrics(&mut metrics)?;
-        windows::core::Result::Ok(metrics.width)
-    };
-    measure().unwrap_or(0.0)
+    MEASURED.with_borrow_mut(|(cached, width)| {
+        if cached == text {
+            return *width;
+        }
+        let measured = (|| unsafe {
+            let layout = fonts
+                .dwrite
+                .CreateTextLayout(&utf16(text), &fonts.body, 2000.0, 45.0)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            windows::core::Result::Ok(metrics.width)
+        })()
+        .unwrap_or(0.0);
+        cached.clear();
+        cached.push_str(text);
+        *width = measured;
+        measured
+    })
 }
 
 // Called before each frame: picks the width and books the next lyric line
 pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
-    let wanted = content().map_or(IDLE, |c| {
-        (measure(fonts, &c.text) + CHROME).ceil().clamp(MIN, MAX)
+    let wanted = content_text().map_or(IDLE, |text| {
+        (measure(fonts, &text) + CHROME).ceil().clamp(MIN, MAX)
     });
     if (SIZE.get().1 - wanted).abs() > 0.5 {
         SIZE.set((current(), wanted, Some(Instant::now())));

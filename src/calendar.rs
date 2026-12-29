@@ -85,6 +85,8 @@ thread_local! {
     static GLIDE: Cell<((f32, f32), (f32, f32), Option<Instant>)> =
         const { Cell::new(((0.0, 0.0), (0.0, 0.0), None)) };
     static SHOWN: Cell<(i64, i64)> = const { Cell::new((0, 0)) }; // month last drawn
+    static BLOB_BRUSH: RefCell<Option<([f32; 4], f32, ID2D1LinearGradientBrush)>> = const { RefCell::new(None) };
+    static NOTE_LAYOUT: RefCell<Option<(String, f32, f32, IDWriteTextLayout)>> = const { RefCell::new(None) };
 }
 
 fn notes_key() -> Option<RegKey> {
@@ -125,6 +127,10 @@ fn save_note(day: i64, note: &str) {
 
 fn note_of(day: i64) -> String {
     NOTES.with_borrow(|n| n.get(&day).cloned().unwrap_or_default())
+}
+
+fn has_note(day: i64) -> bool {
+    NOTES.with_borrow(|n| n.get(&day).is_some_and(|s| !s.is_empty()))
 }
 
 // ---- typing on the island ----
@@ -401,18 +407,33 @@ fn relative(days: i64) -> String {
 fn paragraph(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
+    dwrite: &IDWriteFactory5,
     format: &IDWriteTextFormat,
     note: &str,
     [left, top, right, bottom]: [f32; 4],
     caret: bool,
     alpha: f32,
 ) -> Result<()> {
+    let (w, h) = (right - left, bottom - top);
+    let layout = NOTE_LAYOUT.with_borrow_mut(|cache| -> Result<IDWriteTextLayout> {
+        if let Some((text, cw, ch, layout)) = cache.as_ref()
+            && text == note
+            && (*cw - w).abs() < 0.5
+            && (*ch - h).abs() < 0.5
+        {
+            return Ok(layout.clone());
+        }
+        let layout = unsafe {
+            let text = utf16(note);
+            let layout = dwrite.CreateTextLayout(&text, format, w, h)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout
+        };
+        *cache = Some((note.to_string(), w, h, layout.clone()));
+        Ok(layout)
+    })?;
     unsafe {
-        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let text = utf16(note);
-        let layout = factory.CreateTextLayout(&text, format, right - left, bottom - top)?;
-        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
         brush.SetColor(&rgba(INK, alpha));
         target.DrawTextLayout(
             Vector2 { X: left, Y: top },
@@ -423,7 +444,8 @@ fn paragraph(
         if caret {
             let (mut x, mut y) = (0.0, 0.0);
             let mut metrics = DWRITE_HIT_TEST_METRICS::default();
-            layout.HitTestTextPosition(text.len() as u32, false, &mut x, &mut y, &mut metrics)?;
+            let len = note.encode_utf16().count() as u32;
+            layout.HitTestTextPosition(len, false, &mut x, &mut y, &mut metrics)?;
             brush.SetColor(&rgba(PINK, alpha));
             let bar = rounded(
                 left + x + 1.0,
@@ -559,25 +581,37 @@ pub fn draw(
                 brush.SetColor(&rgba(ACCENT, 0.10 * alpha));
                 target.FillRoundedRectangle(&shape(grow), brush);
             }
-            let stop = |position, color| D2D1_GRADIENT_STOP {
-                position,
-                color: rgba(color, alpha),
-            };
-            let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                startPoint: Vector2 { X: left, Y: top },
-                endPoint: Vector2 {
-                    X: right,
-                    Y: bottom,
-                },
-            };
-            let gradient = target
-                .CreateGradientStopCollection(
-                    &[stop(0.0, ACCENT), stop(1.0, PINK)],
-                    D2D1_GAMMA_2_2,
-                    D2D1_EXTEND_MODE_CLAMP,
-                )
-                .and_then(|stops| target.CreateLinearGradientBrush(&ends, None, &stops));
-            if let Ok(gradient) = gradient {
+            let key = [left, top, right, bottom];
+            let gradient = BLOB_BRUSH.with_borrow_mut(|cache| {
+                if let Some((ck, ca, b)) = cache.as_ref()
+                    && ck.iter().zip(key).all(|(a, b)| (*a - b).abs() < 0.05)
+                    && (*ca - alpha).abs() < 0.01
+                {
+                    return Some(b.clone());
+                }
+                let stop = |position, color| D2D1_GRADIENT_STOP {
+                    position,
+                    color: rgba(color, alpha),
+                };
+                let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: Vector2 { X: left, Y: top },
+                    endPoint: Vector2 {
+                        X: right,
+                        Y: bottom,
+                    },
+                };
+                let created = target
+                    .CreateGradientStopCollection(
+                        &[stop(0.0, ACCENT), stop(1.0, PINK)],
+                        D2D1_GAMMA_2_2,
+                        D2D1_EXTEND_MODE_CLAMP,
+                    )
+                    .and_then(|stops| target.CreateLinearGradientBrush(&ends, None, &stops))
+                    .ok()?;
+                *cache = Some((key, alpha, created.clone()));
+                Some(created)
+            });
+            if let Some(gradient) = gradient {
                 target.FillRoundedRectangle(&shape(0.0), &gradient);
             }
         }
@@ -620,7 +654,7 @@ pub fn draw(
         if day.number == today && !covered {
             panel(cx - 6.0, cy + 8.0, 12.0, 2.5, 1.25, ACCENT, 1.0);
         }
-        if !note_of(day.number).is_empty() {
+        if has_note(day.number) {
             panel(cx + 11.0, cy - 8.0, 5.0, 5.0, 2.5, AMBER, 1.0);
         }
     }
@@ -707,7 +741,16 @@ pub fn draw(
             MUTED,
             [left + 20.0, top + 8.0, inner, top + 26.0],
         );
-    } else if let Err(e) = paragraph(target, brush, &fonts.label, &note, body, typing, alpha) {
+    } else if let Err(e) = paragraph(
+        target,
+        brush,
+        &fonts.dwrite,
+        &fonts.label,
+        &note,
+        body,
+        typing,
+        alpha,
+    ) {
         eprintln!("note draw failed: {e}");
     }
 

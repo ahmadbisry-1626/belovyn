@@ -5,30 +5,36 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+    thread,
     time::Instant,
 };
 use windows::{
     Win32::{
-        Foundation::{LPARAM, SIZE},
+        Foundation::{HWND, LPARAM, SIZE, WPARAM},
         Graphics::{
             Direct2D::{Common::*, *},
             DirectWrite::*,
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
             Gdi::*,
         },
+        System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
         UI::{
             Shell::{
                 IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_RESIZETOFIT,
                 ShellExecuteW,
             },
-            WindowsAndMessaging::SW_SHOWNORMAL,
+            WindowsAndMessaging::{PostMessageW, SW_SHOWNORMAL, WM_APP},
         },
     },
     core::{PCWSTR, Result, w},
 };
 use windows_numerics::Vector2;
+
+pub const WM_SHELF: u32 = WM_APP + 26;
 
 const KEEP: usize = 50;
 const PAD: f32 = 16.0;
@@ -56,6 +62,8 @@ struct Item {
     folder: bool,
     missing: bool,
     icon: Option<Option<Icon>>, // None = not asked yet
+    bitmap: Option<ID2D1Bitmap>,
+    caption: Option<(f32, IDWriteTextLayout)>,
     added: Option<Instant>,
     lift: f32, // 0 = resting, 1 = hovered
 }
@@ -70,6 +78,8 @@ impl Item {
             missing: meta.is_err(),
             path,
             icon: None,
+            bitmap: None,
+            caption: None,
             added: None,
             lift: 0.0,
         }
@@ -87,8 +97,12 @@ impl Item {
     }
 }
 
+static TARGET_HWND: OnceLock<isize> = OnceLock::new();
+static ICON_QUEUE: Mutex<Vec<(String, Option<Icon>)>> = Mutex::new(Vec::new());
+
 thread_local! {
     static ITEMS: RefCell<Vec<Item>> = const { RefCell::new(Vec::new()) }; // newest first
+    static LOADING: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static SCROLL: Cell<usize> = const { Cell::new(0) };
     static SLIDE: Cell<f32> = const { Cell::new(0.0) }; // follows SCROLL smoothly
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
@@ -109,7 +123,8 @@ fn save(items: &[Item]) {
     let _ = fs::write(path, paths.join("\0"));
 }
 
-pub fn start() {
+pub fn start(hwnd: HWND) {
+    let _ = TARGET_HWND.set(hwnd.0 as isize);
     let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else {
         return;
     };
@@ -118,6 +133,29 @@ pub fn start() {
         .filter(|p| !p.is_empty())
         .map(|p| Item::new(p.to_string()));
     ITEMS.set(items.collect());
+}
+
+pub fn drain_icons() {
+    let ready = {
+        let Ok(mut queue) = ICON_QUEUE.lock() else {
+            return;
+        };
+        std::mem::take(&mut *queue)
+    };
+    if ready.is_empty() {
+        return;
+    }
+    LOADING.with_borrow_mut(|loading| {
+        ITEMS.with_borrow_mut(|items| {
+            for (path, icon) in ready {
+                loading.remove(&path);
+                if let Some(item) = items.iter_mut().find(|i| i.path == path) {
+                    item.icon = Some(icon);
+                    item.bitmap = None;
+                }
+            }
+        });
+    });
 }
 
 // Files dropped on the island. Only their paths are kept, nothing is copied.
@@ -199,39 +237,79 @@ fn load_icon(path: &str) -> Result<Icon> {
     }
 }
 
-// Asks Windows only for tiles in view, outside any borrow: the shell can be slow
+// Asks Windows only for tiles in view on a worker thread so the UI never freezes
 fn load_visible() {
-    let wanted: Vec<String> = ITEMS.with_borrow(|items| {
-        items
-            .iter()
-            .skip(SCROLL.get())
-            .take(SHOWN)
-            .filter(|i| i.icon.is_none())
-            .map(|i| i.path.clone())
-            .collect()
+    let wanted: Vec<String> = LOADING.with_borrow_mut(|loading| {
+        ITEMS.with_borrow(|items| {
+            items
+                .iter()
+                .skip(SCROLL.get())
+                .take(SHOWN)
+                .filter_map(|i| {
+                    (i.icon.is_none() && loading.insert(i.path.clone())).then(|| i.path.clone())
+                })
+                .collect()
+        })
     });
-    for path in wanted {
-        let icon = load_icon(&path).ok();
-        ITEMS.with_borrow_mut(|items| {
-            if let Some(item) = items.iter_mut().find(|i| i.path == path) {
-                item.icon = Some(icon);
-            }
-        });
+    if wanted.is_empty() {
+        return;
     }
+    thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let hwnd = TARGET_HWND.get().copied().unwrap_or(0);
+        for path in wanted {
+            let icon = load_icon(&path).ok();
+            if let Ok(mut queue) = ICON_QUEUE.lock() {
+                queue.push((path, icon));
+            }
+            if hwnd != 0 {
+                unsafe {
+                    let _ = PostMessageW(
+                        Some(HWND(hwnd as *mut _)),
+                        WM_SHELF,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+        }
+        unsafe { CoUninitialize() };
+    });
 }
 
-fn draw_icon(target: &ID2D1RenderTarget, icon: &Icon, (cx, cy): (f32, f32), alpha: f32) {
-    let properties = D2D1_BITMAP_PROPERTIES {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
+fn draw_icon(
+    target: &ID2D1RenderTarget,
+    item: &mut Item,
+    (cx, cy): (f32, f32),
+    alpha: f32,
+) {
+    let Some(Some(icon)) = &item.icon else {
+        return;
     };
-    let size = D2D_SIZE_U {
-        width: icon.width,
-        height: icon.height,
+    if item.bitmap.is_none() {
+        let properties = D2D1_BITMAP_PROPERTIES {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+        };
+        let size = D2D_SIZE_U {
+            width: icon.width,
+            height: icon.height,
+        };
+        unsafe {
+            let pixels = icon.pixels.as_ptr().cast();
+            item.bitmap = target
+                .CreateBitmap(size, Some(pixels), icon.width * 4, &properties)
+                .ok();
+        }
+    }
+    let Some(bitmap) = &item.bitmap else {
+        return;
     };
     // keep the shape of photos and videos
     let fit = ART / icon.width.max(icon.height).max(1) as f32;
@@ -243,16 +321,13 @@ fn draw_icon(target: &ID2D1RenderTarget, icon: &Icon, (cx, cy): (f32, f32), alph
         bottom: cy + h / 2.0,
     };
     unsafe {
-        let pixels = icon.pixels.as_ptr().cast();
-        if let Ok(bitmap) = target.CreateBitmap(size, Some(pixels), icon.width * 4, &properties) {
-            target.DrawBitmap(
-                &bitmap,
-                Some(&area),
-                alpha,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                None,
-            );
-        }
+        target.DrawBitmap(
+            bitmap,
+            Some(&area),
+            alpha,
+            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+            None,
+        );
     }
 }
 
@@ -260,22 +335,36 @@ fn draw_icon(target: &ID2D1RenderTarget, icon: &Icon, (cx, cy): (f32, f32), alph
 fn caption(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
-    format: &IDWriteTextFormat,
-    name: &str,
+    fonts: &Fonts,
+    item: &mut Item,
     (x, y, w): (f32, f32, f32),
 ) -> Result<()> {
-    unsafe {
-        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-        let layout = factory.CreateTextLayout(&utf16(name), format, w, 30.0)?;
-        layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-        layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-        layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
-        target.DrawTextLayout(
-            Vector2 { X: x, Y: y },
-            &layout,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-        );
+    let needs_build = item
+        .caption
+        .as_ref()
+        .is_none_or(|(cw, _)| (*cw - w).abs() > 0.5);
+    if needs_build {
+        let name = item.name();
+        let layout = unsafe {
+            let layout = fonts
+                .dwrite
+                .CreateTextLayout(&utf16(&name), &fonts.date, w, 30.0)?;
+            layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+            layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)?;
+            layout
+        };
+        item.caption = Some((w, layout));
+    }
+    if let Some((_, layout)) = &item.caption {
+        unsafe {
+            target.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                layout,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
     }
     Ok(())
 }
@@ -483,24 +572,16 @@ pub fn draw(
 
             let center = (x + w / 2.0, y + 40.0);
             let dim = if item.missing { 0.35 } else { 1.0 };
-            match &item.icon {
-                Some(Some(icon)) => draw_icon(target, icon, center, fade * dim),
-                _ => {
-                    let glyph = if item.folder { "\u{E8B7}" } else { "\u{E7C3}" };
-                    let area = [x, y + 28.0, x + w, y + 52.0];
-                    text(glyph, &fonts.icon_centered, ACCENT, area);
-                }
+            if matches!(&item.icon, Some(Some(_))) {
+                draw_icon(target, item, center, fade * dim);
+            } else {
+                let glyph = if item.folder { "\u{E8B7}" } else { "\u{E7C3}" };
+                let area = [x, y + 28.0, x + w, y + 52.0];
+                text(glyph, &fonts.icon_centered, ACCENT, area);
             }
             let color = if item.missing { MUTED } else { INK };
             unsafe { brush.SetColor(&rgba(color, fade)) };
-            let name = item.name();
-            if let Err(e) = caption(
-                target,
-                brush,
-                &fonts.date,
-                &name,
-                (x + 6.0, y + 72.0, w - 12.0),
-            ) {
+            if let Err(e) = caption(target, brush, fonts, item, (x + 6.0, y + 72.0, w - 12.0)) {
                 eprintln!("shelf name failed: {e}");
             }
 

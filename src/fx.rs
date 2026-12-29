@@ -129,8 +129,6 @@ pub fn mouse(hwnd: HWND, msg: u32, lp: LPARAM) -> bool {
         HOT.set(under.map(|r| (r, Instant::now())));
         changed = true;
     }
-    // the seek bubble follows the pointer
-    changed |= msg == WM_MOUSEMOVE && under.is_some();
     if msg == WM_MOUSEMOVE {
         set_cursor();
     }

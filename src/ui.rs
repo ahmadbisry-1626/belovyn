@@ -38,6 +38,7 @@ pub struct View {
 }
 
 pub struct Fonts {
+    pub dwrite: IDWriteFactory5,
     pub time: IDWriteTextFormat,
     pub date: IDWriteTextFormat,
     pub icon: IDWriteTextFormat,
@@ -117,17 +118,23 @@ impl Fonts {
                 *width = metrics.width;
             }
 
+            let time = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?;
+            let date = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 10.5)?;
+            let icon = format(
+                w!("Segoe MDL2 Assets"),
+                false,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                ICON_W,
+            )?;
+            let label = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?;
+
             Ok(Self {
-                time: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_SEMI_BOLD, 14.5)?,
-                date: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 10.5)?,
-                icon: format(
-                    w!("Segoe MDL2 Assets"),
-                    false,
-                    DWRITE_FONT_WEIGHT_NORMAL,
-                    ICON_W,
-                )?,
+                dwrite: factory,
+                time,
+                date,
+                icon,
                 icon_centered,
-                label: format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_NORMAL, 13.0)?,
+                label,
                 tab,
                 body,
                 tile_title,
