@@ -245,6 +245,8 @@ pub fn start(hwnd: HWND) {
         loop {
             if rebind {
                 binding = manager.GetCurrentSession().and_then(|s| bind(s, &tx)).ok();
+                let app = binding.as_ref().and_then(|b| b.session.SourceAppUserModelId().ok());
+                crate::volume::follow(app.map(|id| id.to_string()).unwrap_or_default());
             }
 
             let mut track = binding.as_ref().and_then(|b| read(&b.session));
