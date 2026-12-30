@@ -19,6 +19,7 @@ use windows_numerics::Vector2;
 
 pub const WM_NOTES: u32 = WM_APP + 20;
 pub const CARET: usize = 0x4E07; // timer id
+pub const SAVE: usize = 0x4E08; // debounced save timer id
 
 const PAD: f32 = 16.0;
 const LIST_W: f32 = 180.0;
@@ -71,6 +72,11 @@ struct State {
     anim: Option<Anim>,
     trash: Option<(Note, Instant)>,
     layout: Option<IDWriteTextLayout>,
+    layout_key: Option<(u64, u32)>,
+    layout_height: f32,
+    layout_dirty: bool,
+    dir_ready: bool,
+    dirty: bool,
     qcaret: usize,
     qanchor: usize,
 }
@@ -113,14 +119,21 @@ fn shift() -> bool {
 }
 
 impl State {
-    fn text(&self) -> String {
+    fn current_text(&self) -> &str {
         self.notes
             .iter()
             .find(|n| n.id == self.cur)
-            .map_or(String::new(), |n| n.text.clone())
+            .map_or("", |n| n.text.as_str())
+    }
+
+    fn text(&self) -> String {
+        self.current_text().to_owned()
     }
 
     fn visible(&self) -> Vec<&Note> {
+        if self.query.is_empty() {
+            return self.notes.iter().collect();
+        }
         let q = self.query.to_lowercase();
         self.notes
             .iter()
@@ -150,10 +163,36 @@ impl State {
         self.notes.sort_by_key(|n| !n.pinned);
     }
 
-    fn persist(&self) {
+    fn arm_caret(&self) {
+        if self.owner != 0 {
+            unsafe {
+                let _ = SetTimer(Some(HWND(self.owner as *mut _)), CARET, 530, None);
+            }
+        }
+    }
+
+    fn schedule_save(&mut self) {
+        self.dirty = true;
+        if self.owner != 0 {
+            unsafe {
+                let _ = SetTimer(Some(HWND(self.owner as *mut _)), SAVE, 450, None);
+            }
+        }
+    }
+
+    fn persist(&mut self) {
+        if self.owner != 0 {
+            unsafe {
+                let _ = KillTimer(Some(HWND(self.owner as *mut _)), SAVE);
+            }
+        }
+        self.dirty = false;
         let Some(path) = file() else { return };
-        if let Some(folder) = path.parent() {
-            let _ = fs::create_dir_all(folder);
+        if !self.dir_ready {
+            if let Some(folder) = path.parent() {
+                let _ = fs::create_dir_all(folder);
+            }
+            self.dir_ready = true;
         }
         let records: Vec<String> = self
             .notes
@@ -250,13 +289,14 @@ impl State {
         self.notes
             .retain(|n| n.id == id || !n.text.trim().is_empty());
         self.cur = id;
-        self.caret = self.text().len();
+        self.caret = self.current_text().len();
         self.anchor = self.caret;
         self.undo.clear();
         self.redo.clear();
         self.scroll = 0.0;
         self.follow = true;
         self.searching = false;
+        self.layout_dirty = true;
     }
 
     fn put(&mut self, text: String, caret: usize) {
@@ -282,9 +322,10 @@ impl State {
             self.notes.insert(0, note);
             self.sort();
         }
+        self.layout_dirty = true;
         self.animate_from(from, None);
         (self.caret, self.anchor, self.follow) = (caret, caret, true);
-        self.persist();
+        self.schedule_save();
     }
 
     fn selection(&self) -> (usize, usize) {
@@ -382,13 +423,27 @@ pub fn enter() {
         s.clear_query();
         let id = s.notes.first().map_or(0, |n| n.id);
         s.open(id);
+        s.arm_caret();
     });
+}
+
+pub fn flush() -> bool {
+    with(|s| {
+        if s.dirty {
+            s.persist();
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn finish() {
     with(|s| {
         s.notes.retain(|n| !n.text.trim().is_empty());
-        s.persist();
+        if s.dirty {
+            s.persist();
+        }
         s.dragging = false;
     });
 }
@@ -453,6 +508,7 @@ fn paste(owner: isize) -> Option<String> {
 pub fn key(c: char) -> bool {
     with(|s| {
         s.hide_caret = false;
+        s.arm_caret();
         match c {
             '\u{e}' => s.open(0), // Ctrl+N
             '\u{6}' => {
@@ -525,6 +581,7 @@ pub fn key(c: char) -> bool {
 
 pub fn keydown(vk: u32) -> bool {
     with(|s| {
+        s.arm_caret();
         if s.searching {
             return s.search_keydown(vk);
         }
@@ -698,10 +755,6 @@ pub fn draw(
     };
 
     with(|s| {
-        unsafe {
-            let _ = SetTimer(Some(HWND(s.owner as *mut _)), CARET, 530, None);
-        }
-
         // header
         button(
             [PAD, 88.0, 62.0, 20.0],
@@ -741,14 +794,19 @@ pub fn draw(
             [PAD + 4.0, 116.0, 24.0, 28.0],
         );
         let (x, w) = (PAD + 32.0, LIST_W - 40.0);
-        let measure = |end: usize| unsafe {
+        let measure = |end: usize| {
+            if end == 0 {
+                return 0.0;
+            }
             let mut m = DWRITE_TEXT_METRICS::default();
             let part = utf16(&s.query[..end]);
-            if let Ok(l) = fonts
-                .dwrite
-                .CreateTextLayout(&part, &fonts.label, 2000.0, 28.0)
-            {
-                let _ = l.GetMetrics(&mut m);
+            unsafe {
+                if let Ok(l) = fonts
+                    .dwrite
+                    .CreateTextLayout(&part, &fonts.label, 2000.0, 28.0)
+                {
+                    let _ = l.GetMetrics(&mut m);
+                }
             }
             m.widthIncludingTrailingWhitespace
         };
@@ -800,6 +858,9 @@ pub fn draw(
                 1.0
             }
         });
+        if t >= 1.0 && s.anim.is_some() {
+            s.anim = None;
+        }
         let ease = 1.0 - (1.0 - t).powi(3);
         let row = |n: &Note, y: f32, x: f32, a: f32| {
             let selected = n.id == s.cur;
@@ -888,6 +949,8 @@ pub fn draw(
         let words = body.split_whitespace().count();
         let status = if words == 0 {
             "New note".into()
+        } else if s.dirty {
+            format!("{words} words  \u{00B7}  Saving\u{2026}")
         } else {
             format!("{words} words  \u{00B7}  Saved")
         };
@@ -914,32 +977,41 @@ pub fn draw(
             );
         }
 
-        let wide = utf16(&body);
         let w = (right - 14.0 - TX).max(1.0);
-        s.layout = unsafe {
-            fonts
-                .dwrite
-                .CreateTextLayout(&wide, &fonts.label, w, 10_000.0)
-                .ok()
-        };
+        let key = (s.cur, w.to_bits());
+        if s.layout_dirty || s.layout_key != Some(key) || s.layout.is_none() {
+            let wide = utf16(&body);
+            let made = unsafe {
+                fonts
+                    .dwrite
+                    .CreateTextLayout(&wide, &fonts.label, w, 10_000.0)
+                    .ok()
+            };
+            if let Some(l) = &made {
+                let mut size = DWRITE_TEXT_METRICS::default();
+                unsafe {
+                    let _ = l.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+                    let _ = l.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                    let _ = l.GetMetrics(&mut size);
+                }
+                s.layout_height = size.height;
+            } else {
+                s.layout_height = 0.0;
+            }
+            s.layout = made;
+            s.layout_key = Some(key);
+            s.layout_dirty = false;
+        }
         let Some(layout) = s.layout.clone() else {
             return;
         };
-        unsafe {
-            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-        }
-        let mut size = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            let _ = layout.GetMetrics(&mut size);
-        }
         let (cx, cy, ch) = s.caret_box(&body);
         if s.follow {
             s.scroll = s.scroll.min(cy).max(cy + ch - TH);
         }
         s.scroll = s
             .scroll
-            .clamp(0.0, (size.height.max(cy + ch) - TH).max(0.0));
+            .clamp(0.0, (s.layout_height.max(cy + ch) - TH).max(0.0));
         let top = TY - s.scroll;
 
         unsafe {

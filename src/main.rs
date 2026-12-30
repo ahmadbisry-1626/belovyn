@@ -587,6 +587,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             }
         }),
+        WM_TIMER if wp.0 == notes::SAVE => with_app(|app| {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), notes::SAVE);
+            }
+            if notes::flush() && app.tab == 0 && tools::notes_open() {
+                app.render(hwnd);
+            }
+        }),
 
         // drawn twice: moving to another screen can change the DPI
         settings::WM_SETTINGS => with_app(|app| {
@@ -607,6 +615,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // shutdown or logoff: give Windows its popups back
         WM_ENDSESSION if wp.0 != 0 => shutdown(),
         WM_DESTROY => unsafe {
+            let _ = notes::flush();
             shutdown();
             system::unwatch_fullscreen(hwnd);
             tray::remove(hwnd);
