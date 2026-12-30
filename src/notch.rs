@@ -2,7 +2,10 @@ use crate::{
     animate, lyrics, media, media_page, notifs, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
-use std::{cell::Cell, time::Instant};
+use std::{
+    cell::{Cell, RefCell},
+    time::Instant,
+};
 use windows::Win32::{
     Foundation::HWND,
     Graphics::{
@@ -11,92 +14,95 @@ use windows::Win32::{
     },
     UI::WindowsAndMessaging::{IsWindowVisible, KillTimer, SetTimer},
 };
+use windows_numerics::Vector2;
 
 pub const LYRIC: usize = 5; // timer id
 const IDLE: f32 = 155.0;
 const MIN: f32 = 180.0;
-const MAX: f32 = 460.0;
-const CHROME: f32 = 107.0; // cover, eyes and padding around the text
-const RESIZE_MS: f32 = 350.0;
+const MAX: f32 = 420.0;
+const LOW: f32 = 45.0; // idle and timers
+const HIGH: f32 = 54.0; // two lines
+const TEXT_X: f32 = 54.0;
+const CHROME: f32 = 111.0; // cover, eyes and padding around the text
+const RESIZE_MS: f32 = 380.0;
+const SWAP_MS: f32 = 260.0;
 
-// (from, to, started) of the collapsed width
+type Size = (f32, f32);
+
+// (from, to, started) of the collapsed size
 thread_local! {
-    static SIZE: Cell<(f32, f32, Option<Instant>)> = const { Cell::new((IDLE, IDLE, None)) };
-    static MEASURED: std::cell::RefCell<(String, f32)> = const { std::cell::RefCell::new((String::new(), 0.0)) };
+    static SIZE: Cell<(Size, Size, Option<Instant>)> =
+        const { Cell::new(((IDLE, LOW), (IDLE, LOW), None)) };
+    static SWAP: RefCell<(String, Option<Instant>)> = const { RefCell::new((String::new(), None)) };
+    static MEASURED: RefCell<(String, f32)> = const { RefCell::new((String::new(), 0.0)) };
 }
 
-pub fn width() -> f32 {
-    current()
-}
-
-fn progress(start: Option<Instant>) -> f32 {
+fn progress(start: Option<Instant>, length: f32) -> f32 {
     let ms = if crate::prefs::read(|p| p.animations) {
-        RESIZE_MS
+        length
     } else {
         1.0
     };
     start.map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
 }
 
-fn current() -> f32 {
+fn current() -> Size {
     let (from, to, start) = SIZE.get();
-    let ease = 1.0 - (1.0 - progress(start)).powi(3);
-    from + (to - from) * ease
+    let u = progress(start, RESIZE_MS) - 1.0;
+    let spring = 1.0 + 2.2 * u * u * u + 1.2 * u * u;
+    (
+        from.0 + (to.0 - from.0) * spring,
+        from.1 + (to.1 - from.1) * spring,
+    )
+}
+
+pub fn width() -> f32 {
+    current().0
+}
+
+pub fn height() -> f32 {
+    current().1
+}
+
+fn swap_progress() -> f32 {
+    progress(SWAP.with_borrow(|s| s.1), SWAP_MS)
 }
 
 pub fn animating() -> bool {
-    progress(SIZE.get().2) < 1.0
+    progress(SIZE.get().2, RESIZE_MS) < 1.0 || swap_progress() < 1.0
 }
 
-// 0 = idle eyes only, 1 = showing a song
+// 0 = idle eyes only, 1 = showing something
 fn mix() -> f32 {
-    ((current() - IDLE) / (MIN - IDLE)).clamp(0.0, 1.0)
+    ((width() - IDLE) / (MIN - IDLE)).clamp(0.0, 1.0)
 }
 
 // What the collapsed notch shows: a new notification wins over the song
 struct Content {
-    text: String,
+    top: String,
+    bottom: String,
     image: Option<Vec<u8>>,
     alert: bool,
 }
 
-fn content_text() -> Option<String> {
+fn content(with_image: bool) -> Option<Content> {
     if let Some((item, _)) = notifs::state().alert() {
-        let text = if item.id != 0 && crate::prefs::read(|p| p.privacy) {
-            format!("{}: New notification", item.app)
+        let (top, bottom) = if item.id != 0 && crate::prefs::read(|p| p.privacy) {
+            (item.app.to_string(), "New notification".to_string())
         } else if item.body.is_empty() {
-            item.title.clone()
+            (item.app.to_string(), item.title.to_string())
         } else {
-            format!(
-                "{}: {}",
-                item.title,
-                item.body.lines().next().unwrap_or_default()
-            )
+            let body = item.body.lines().next().unwrap_or_default();
+            (item.title.to_string(), body.to_string())
         };
-        return Some(text);
-    }
-    let guard = media::now();
-    let track = guard.as_ref().filter(|t| t.playing)?;
-    let lyric = lyrics::line(track).filter(|_| crate::prefs::read(|p| p.lyrics));
-    Some(lyric.unwrap_or_else(|| track.title.clone()))
-}
-
-fn content() -> Option<Content> {
-    if let Some((item, _)) = notifs::state().alert() {
-        let text = if item.id != 0 && crate::prefs::read(|p| p.privacy) {
-            format!("{}: New notification", item.app)
-        } else if item.body.is_empty() {
-            item.title.clone()
-        } else {
-            format!(
-                "{}: {}",
-                item.title,
-                item.body.lines().next().unwrap_or_default()
-            )
-        };
-        let image = item.icon.as_ref().map(|i| i.to_vec());
+        let image = item
+            .icon
+            .as_ref()
+            .filter(|_| with_image)
+            .map(|i| i.to_vec());
         return Some(Content {
-            text,
+            top,
+            bottom,
             image,
             alert: true,
         });
@@ -104,47 +110,84 @@ fn content() -> Option<Content> {
     let guard = media::now();
     let track = guard.as_ref().filter(|t| t.playing)?;
     let lyric = lyrics::line(track).filter(|_| crate::prefs::read(|p| p.lyrics));
-    let text = lyric.unwrap_or_else(|| track.title.clone());
+    let (top, bottom) = match lyric {
+        Some(line) => (track.title.clone(), line),
+        None => ("Now playing".to_string(), track.title.clone()),
+    };
     Some(Content {
-        text,
-        image: track.art.clone(),
+        top,
+        bottom,
+        image: track.art.clone().filter(|_| with_image),
         alert: false,
     })
 }
 
-fn measure(fonts: &Fonts, text: &str) -> f32 {
+// one line, ending in "…" when it doesn't fit
+fn line(
+    fonts: &Fonts,
+    text: &str,
+    format: &IDWriteTextFormat,
+    w: f32,
+    h: f32,
+) -> Option<IDWriteTextLayout> {
+    unsafe {
+        let layout = fonts
+            .dwrite
+            .CreateTextLayout(&utf16(text), format, w.max(1.0), h)
+            .ok()?;
+        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+        let sign = fonts.dwrite.CreateEllipsisTrimmingSign(format).ok()?;
+        let trimming = DWRITE_TRIMMING {
+            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+            ..Default::default()
+        };
+        let _ = layout.SetTrimming(&trimming, &sign);
+        Some(layout)
+    }
+}
+
+// width of the longer line
+fn measure(fonts: &Fonts, content: &Content) -> f32 {
+    let key = format!("{}\n{}", content.top, content.bottom);
     MEASURED.with_borrow_mut(|(cached, width)| {
-        if cached == text {
-            return *width;
+        if *cached != key {
+            let of = |text: &str, format: &IDWriteTextFormat| {
+                let mut m = DWRITE_TEXT_METRICS::default();
+                if let Some(layout) = line(fonts, text, format, 2000.0, 20.0) {
+                    unsafe {
+                        let _ = layout.GetMetrics(&mut m);
+                    }
+                }
+                m.width
+            };
+            *width = of(&content.top, &fonts.tile_title).max(of(&content.bottom, &fonts.label));
+            *cached = key;
         }
-        let measured = (|| unsafe {
-            let layout = fonts
-                .dwrite
-                .CreateTextLayout(&utf16(text), &fonts.body, 2000.0, 45.0)?;
-            let mut metrics = DWRITE_TEXT_METRICS::default();
-            layout.GetMetrics(&mut metrics)?;
-            windows::core::Result::Ok(metrics.width)
-        })()
-        .unwrap_or(0.0);
-        cached.clear();
-        cached.push_str(text);
-        *width = measured;
-        measured
+        *width
     })
 }
 
-// Called before each frame: picks the width and books the next lyric line
+// Called before each frame: picks the size and books the next lyric line
 pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
     let clock = timers::live().filter(|_| notifs::state().alert().is_none());
     let wanted = match clock {
         // fixed widths, so the notch doesn't wobble every second
-        Some(live) if live.timer.is_some() && live.stopwatch.is_some() => 232.0,
-        Some(_) => MIN,
-        None => content_text().map_or(IDLE, |text| {
-            (measure(fonts, &text) + CHROME).ceil().clamp(MIN, MAX)
-        }),
+        Some(live) if live.timer.is_some() && live.stopwatch.is_some() => (232.0, LOW),
+        Some(_) => (MIN, LOW),
+        None => match content(false) {
+            Some(c) => {
+                let changed = SWAP.with_borrow(|s| s.0 != c.bottom);
+                if changed {
+                    SWAP.set((c.bottom.clone(), Some(Instant::now())));
+                    animate(hwnd);
+                }
+                ((measure(fonts, &c) + CHROME).ceil().clamp(MIN, MAX), HIGH)
+            }
+            None => (IDLE, LOW),
+        },
     };
-    if (SIZE.get().1 - wanted).abs() > 0.5 {
+    let to = SIZE.get().1;
+    if (to.0 - wanted.0).abs() > 0.5 || (to.1 - wanted.1).abs() > 0.5 {
         SIZE.set((current(), wanted, Some(Instant::now())));
         animate(hwnd);
     }
@@ -168,7 +211,7 @@ pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
             }
         }
     }
-    current()
+    width()
 }
 
 // Eyes sit in the middle, or move right to make room for the song
@@ -195,30 +238,28 @@ pub fn draw(
         draw_clock(target, brush, fonts, &live, alpha);
         return;
     }
-    let Some(content) = content() else { return };
-    let line = content.text;
-    if content.alert {
-        let flush = crate::prefs::read(|p| p.top_offset) == 0;
-        let top = if flush { -24.0 } else { 0.75 };
-        let edge = rounded(0.75, top, width - 1.5, 44.25 - top, 21.75);
-        unsafe {
-            brush.SetColor(&rgba(0x6ee7a0, 0.8 * alpha));
-            target.DrawRoundedRectangle(&edge, brush, 1.5, None);
-        }
-    }
+    let Some(content) = content(true) else { return };
+    let cy = height() / 2.0;
 
-    let cover = rounded(16.0, 10.5, 24.0, 24.0, 7.0);
+    // round for music, soft square for apps
+    let radius = if content.alert { 10.0 } else { 16.0 };
+    let cover = rounded(14.0, cy - 16.0, 32.0, 32.0, radius);
     unsafe {
-        brush.SetColor(&rgba(0xffffff, 0.08 * alpha));
+        brush.SetColor(&rgba(0xFFFFFF, 0.08 * alpha));
         target.FillRoundedRectangle(&cover, brush);
     }
     if let Some(pixels) = &content.image {
         media_page::cover_art(target, pixels, &cover, alpha);
-    } else if content.alert {
+    } else {
+        let glyph = if content.alert {
+            "\u{EA8F}"
+        } else {
+            "\u{E8D6}"
+        };
         unsafe {
-            brush.SetColor(&rgba(0x6ee7a0, alpha));
+            brush.SetColor(&rgba(0xD8BBFF, alpha));
             target.DrawText(
-                &utf16("\u{EA8F}"),
+                &utf16(glyph),
                 &fonts.icon_centered,
                 &cover.rect,
                 brush,
@@ -227,30 +268,51 @@ pub fn draw(
             );
         }
     }
-
-    let clip = D2D_RECT_F {
-        left: 50.0,
-        top: 0.0,
-        right: width - 53.0,
-        bottom: 45.0,
-    };
-    let area = D2D_RECT_F {
-        right: 50.0 + measure(fonts, &line) + 1.0,
-        ..clip
-    };
-    unsafe {
-        brush.SetColor(&rgba(0xd7f3ff, alpha));
-        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-        target.DrawText(
-            &utf16(&line),
-            &fonts.body,
-            &area,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_NONE,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-        target.PopAxisAlignedClip();
+    if content.alert {
+        // unread dot, with a dark ring so it reads on any icon
+        unsafe {
+            brush.SetColor(&rgba(0x1E1B24, alpha));
+            target.FillRoundedRectangle(&rounded(38.0, cy - 19.0, 11.0, 11.0, 5.5), brush);
+            brush.SetColor(&rgba(0x9DF3C4, alpha));
+            target.FillRoundedRectangle(&rounded(40.0, cy - 17.0, 7.0, 7.0, 3.5), brush);
+        }
     }
+
+    let w = width - TEXT_X - 53.0;
+    let put = |text: &str, format: &IDWriteTextFormat, color: u32, a: f32, y: f32, h: f32| {
+        if let Some(layout) = line(fonts, text, format, w, h) {
+            unsafe {
+                brush.SetColor(&rgba(color, a * alpha));
+                let origin = Vector2 { X: TEXT_X, Y: y };
+                target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    };
+    if content.alert {
+        put(
+            &content.top,
+            &fonts.tile_title,
+            0xFFF6FA,
+            1.0,
+            cy - 17.0,
+            16.0,
+        );
+    } else {
+        put(
+            &content.top,
+            &fonts.tile_sub,
+            0x9A93A8,
+            1.0,
+            cy - 17.0,
+            16.0,
+        );
+    }
+
+    // the new line rises into place
+    let t = swap_progress();
+    let ease = 1.0 - (1.0 - t).powi(3);
+    let y = cy - 2.0 + 7.0 * (1.0 - ease);
+    put(&content.bottom, &fonts.label, 0xFFF6FA, ease, y, 19.0);
 }
 
 fn draw_clock(
@@ -266,7 +328,7 @@ fn draw_clock(
             left,
             top: 0.0,
             right: left + width,
-            bottom: 45.0,
+            bottom: LOW,
         };
         target.DrawText(
             &utf16(s),
@@ -295,7 +357,7 @@ fn draw_clock(
     }
     if live.timer.is_some() && live.stopwatch.is_some() {
         unsafe {
-            brush.SetColor(&rgba(0xffffff, 0.14 * alpha));
+            brush.SetColor(&rgba(0xFFFFFF, 0.14 * alpha));
             target.FillRoundedRectangle(&rounded(97.0, 14.5, 1.0, 16.0, 0.5), brush);
         }
     }

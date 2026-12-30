@@ -101,7 +101,8 @@ impl Canvas {
         let panel = PANEL.0 + (WIDE - PANEL.0) * view.wide;
         let w = (notch + (panel - notch) * view.open).clamp(NOTCH.0, MAX.0);
         let full = PANEL.1 + (TALL - PANEL.1) * view.tall;
-        let h = (NOTCH.1 + (full - NOTCH.1) * view.open).clamp(NOTCH.1, MAX.1);
+        let rest = crate::notch::height();
+        let h = (rest + (full - rest) * view.open).clamp(NOTCH.1, MAX.1);
         let size = SIZE {
             cx: (w * scale).round() as i32,
             cy: (h * scale).round() as i32,
@@ -149,7 +150,10 @@ impl Canvas {
             crate::eyes::draw(
                 &self.target,
                 brush,
-                (crate::notch::eyes_center(w, view.open), NOTCH.1 / 2.0 - 1.0),
+                (
+                    crate::notch::eyes_center(w, view.open),
+                    (rest + (NOTCH.1 - rest) * view.open.clamp(0.0, 1.0)) / 2.0 - 1.0,
+                ),
                 (view.open, view.eye, view.look),
             );
 

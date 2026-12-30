@@ -17,7 +17,6 @@ pub const TIMER: usize = 11;
 const WHITE: u32 = 0xfff6fa;
 const GREEN: u32 = 0x6ee7a0;
 const GLOW: u32 = 0xd8bbff;
-const NOTE: u32 = 0xffb3d9;
 const SLEEPY: u32 = 0xa6daff;
 
 const SLEEP_AFTER: u32 = 120_000; // ms without mouse or keyboard
@@ -298,28 +297,15 @@ pub fn draw(
         stroke((x, y - s), (x, y + s), WHITE, shine);
     }
 
-    // notes float up while humming, z's while asleep
-    let music = matches!(mood, Mood::Music | Mood::Peek);
-    if (music || mood == Mood::Sleepy) && collapsed > 0.0 {
-        let speed = if music { 1.8 } else { 3.0 };
-        for (side, offset) in [(1.0_f32, 0.0_f32), (-1.0, 0.5)] {
-            if !music && side < 0.0 {
-                continue;
-            }
-            let p = (t / speed + offset).fract();
-            let x = center + side * 20.0 + (p * 2.0 * PI).sin() * 2.0;
-            let y = 27.0 - p * 18.0;
-            let alpha = (p * PI).sin() * collapsed;
-            if music {
-                fill(x, y, 2.3, 1.8, NOTE, alpha);
-                stroke((x + 1.8, y), (x + 1.8, y - 7.0), NOTE, alpha);
-                stroke((x + 1.8, y - 7.0), (x + 4.4, y - 4.8), NOTE, alpha);
-            } else {
-                let s = 2.0 + p * 1.6;
-                stroke((x - s, y - s), (x + s, y - s), SLEEPY, alpha);
-                stroke((x + s, y - s), (x - s, y + s), SLEEPY, alpha);
-                stroke((x - s, y + s), (x + s, y + s), SLEEPY, alpha);
-            }
-        }
+    // z's float up while asleep
+    if mood == Mood::Sleepy && collapsed > 0.0 {
+        let p = (t / 3.0).fract();
+        let x = center + 20.0 + (p * 2.0 * PI).sin() * 2.0;
+        let y = 27.0 - p * 18.0;
+        let alpha = (p * PI).sin() * collapsed;
+        let s = 2.0 + p * 1.6;
+        stroke((x - s, y - s), (x + s, y - s), SLEEPY, alpha);
+        stroke((x + s, y - s), (x - s, y + s), SLEEPY, alpha);
+        stroke((x - s, y + s), (x + s, y + s), SLEEPY, alpha);
     }
 }
