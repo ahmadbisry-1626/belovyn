@@ -286,7 +286,7 @@ pub fn live() -> Option<Live> {
     (timer.is_some() || stopwatch.is_some()).then_some(Live { timer, stopwatch })
 }
 
-// A track with an arc on top, starting at 12 o'clock (for the notch)
+// A solid round track with a smooth arc on top, starting at 12 o'clock (for the notch)
 pub fn ring(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -295,22 +295,79 @@ pub fn ring(
     progress: f32,
     alpha: f32,
 ) {
-    // twelve dots are cheap and stay crisp at this size
-    let lit = (progress * 12.0).ceil() as usize;
-    for i in 0..12 {
-        let (sin, cos) = (i as f32 / 12.0 * TAU).sin_cos();
-        let dot = D2D1_ELLIPSE {
-            point: Vector2 {
-                X: cx + radius * sin,
-                Y: cy - radius * cos,
-            },
-            radiusX: 1.6,
-            radiusY: 1.6,
-        };
-        unsafe {
-            brush.SetColor(&rgba(BLUE, if i < lit { alpha } else { 0.2 * alpha }));
-            target.FillEllipse(&dot, brush);
+    const STROKE: f32 = 2.6;
+    let p = progress.clamp(0.0, 1.0);
+    let circle = D2D1_ELLIPSE {
+        point: Vector2 { X: cx, Y: cy },
+        radiusX: radius,
+        radiusY: radius,
+    };
+    unsafe {
+        // faint full track
+        brush.SetColor(&rgba(BLUE, 0.18 * alpha));
+        target.DrawEllipse(&circle, brush, STROKE, None);
+
+        if p <= 0.001 {
+            return;
         }
+        brush.SetColor(&rgba(BLUE, alpha));
+        if p >= 0.999 {
+            target.DrawEllipse(&circle, brush, STROKE, None);
+            return;
+        }
+
+        let Ok(factory) = target.GetFactory() else {
+            return;
+        };
+        let Ok(path) = factory.CreatePathGeometry() else {
+            return;
+        };
+        let Ok(sink) = path.Open() else {
+            return;
+        };
+        let (sin, cos) = (p * TAU).sin_cos();
+        let start = Vector2 {
+            X: cx,
+            Y: cy - radius,
+        };
+        let end = Vector2 {
+            X: cx + radius * sin,
+            Y: cy - radius * cos,
+        };
+        sink.BeginFigure(start, D2D1_FIGURE_BEGIN_HOLLOW);
+        sink.AddArc(&D2D1_ARC_SEGMENT {
+            point: end,
+            size: D2D_SIZE_F {
+                width: radius,
+                height: radius,
+            },
+            rotationAngle: 0.0,
+            sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+            arcSize: if p > 0.5 {
+                D2D1_ARC_SIZE_LARGE
+            } else {
+                D2D1_ARC_SIZE_SMALL
+            },
+        });
+        sink.EndFigure(D2D1_FIGURE_END_OPEN);
+        if sink.Close().is_err() {
+            return;
+        }
+
+        thread_local! {
+            static CAP: std::cell::RefCell<Option<ID2D1StrokeStyle>> = const { std::cell::RefCell::new(None) };
+        }
+        CAP.with_borrow_mut(|slot| {
+            if slot.is_none() {
+                let props = D2D1_STROKE_STYLE_PROPERTIES {
+                    startCap: D2D1_CAP_STYLE_ROUND,
+                    endCap: D2D1_CAP_STYLE_ROUND,
+                    ..Default::default()
+                };
+                *slot = factory.CreateStrokeStyle(&props, None).ok();
+            }
+            target.DrawGeometry(&path, brush, STROKE, slot.as_ref());
+        });
     }
 }
 

@@ -10,43 +10,44 @@ use windows::Win32::{
         DirectWrite::*,
     },
 };
+use windows_numerics::Matrix3x2;
 
 const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
 const TOP: f32 = 92.0;
-const AREA_H: f32 = 152.0; // 260 - 92 (top) - 16 (bottom pad)
+const TILE_W: f32 = 84.66; // 6 tiles + 5 gaps = 548
+const TILE_H: f32 = 100.0;
+const BAR_Y: f32 = TOP + TILE_H + GAP;
+const BAR_H: f32 = 44.0;
 
-// Kiri hero System (176x152), kanan 3x2 kartu horizontal (116x72)
-// Total lebar: 16 + 176 + 8 + (116*3 + 8*2) + 16 = 580 pas
-const SYS_W: f32 = 176.0;
-const CARD_W: f32 = 116.0;
-const CARD_H: f32 = 72.0; // 72*2 + 8 = 152 pas
-const BADGE: f32 = 30.0;
-
+const SURFACE: u32 = 0x2B2635;
+const INK: u32 = 0xFFF6FA;
+const MUTED: u32 = 0x9A93A8;
 const ACCENT_SYSTEM: u32 = 0x9DF3C4; // mint
-const ACCENT_CLIP: u32 = 0xFFE599; // butter yellow
-const ACCENT_NOTES: u32 = 0xFFC4A3; // soft peach
-const ACCENT_TIMER: u32 = 0xA6DAFF; // baby blue
-const ACCENT_CALC: u32 = 0xD4BBFF; // soft lavender
-const ACCENT_DROP: u32 = 0xFFB3D9; // bubblegum pink
-const ACCENT_DRAW: u32 = 0xA8EDE2; // soft aqua
-const ACCENT_WARN: u32 = 0xF08A70; // coral saat > 85%
+const ACCENT_RAM: u32 = 0xA6DAFF; // baby blue
+const ACCENT_WARN: u32 = 0xF08A70; // above 85%
+
+const APPS: [(&str, &str, u32); 6] = [
+    ("Clipboard", "\u{E77F}", 0xE5A000), // amber
+    ("Notes", "\u{E70B}", 0xFA7060),     // coral
+    ("Timer", "\u{E916}", 0x3B8CF5),     // blue
+    ("Calc", "\u{E8EF}", 0x8B5CF6),      // violet
+    ("Pick", "\u{EF3C}", 0xE8559B),      // pink
+    ("Draw", "\u{E70F}", 0x14B8A6),      // teal
+];
 
 thread_local!(static OPEN: Cell<Option<usize>> = const { Cell::new(None) });
 
+// 0 = system bar, 1..=6 = app tiles
 fn tile_rect(index: usize) -> (f32, f32, f32, f32) {
-    let gx = PAD + SYS_W + GAP;
-    let col = |c: usize| gx + (CARD_W + GAP) * c as f32;
-    let row = |r: usize| TOP + (CARD_H + GAP) * r as f32;
-
     match index {
-        0 => (PAD, TOP, SYS_W, AREA_H),        // System (hero kiri)
-        1 => (col(0), row(0), CARD_W, CARD_H), // Clipboard
-        2 => (col(1), row(0), CARD_W, CARD_H), // Notes
-        3 => (col(2), row(0), CARD_W, CARD_H), // Timer
-        4 => (col(0), row(1), CARD_W, CARD_H), // Calc
-        5 => (col(1), row(1), CARD_W, CARD_H), // Pick (Eyedropper)
-        6 => (col(2), row(1), CARD_W, CARD_H), // Draw
+        0 => (PAD, BAR_Y, 548.0, BAR_H),
+        1..=6 => (
+            PAD + (TILE_W + GAP) * (index - 1) as f32,
+            TOP,
+            TILE_W,
+            TILE_H,
+        ),
         _ => (0.0, 0.0, 0.0, 0.0),
     }
 }
@@ -71,190 +72,97 @@ pub fn draw(
         return;
     }
 
-    let draw_text = |s: &str, format: &IDWriteTextFormat, rect: D2D_RECT_F| unsafe {
+    let fill = |[x, y, w, h]: [f32; 4], radius: f32, color: u32, a: f32| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
+    };
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
+        brush.SetColor(&rgba(color, alpha));
+        let area = D2D_RECT_F {
+            left: x,
+            top: y,
+            right: x + w,
+            bottom: y + h,
+        };
         target.DrawText(
             &utf16(s),
             format,
-            &rect,
+            &area,
             brush,
             D2D1_DRAW_TEXT_OPTIONS_NONE,
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
 
-    let draw_card = |x: f32, y: f32, w: f32, h: f32, accent: u32, r: f32| unsafe {
-        let card = rounded(x, y, w, h, r);
-        brush.SetColor(&rgba(accent, 0.12 * alpha));
-        target.FillRoundedRectangle(&card, brush);
-        brush.SetColor(&rgba(accent, 0.34 * alpha));
-        target.DrawRoundedRectangle(&card, brush, 1.0, None);
-    };
-
-    let draw_bar = |bx: f32, by: f32, bw: f32, bh: f32, pct: f32, accent: u32| unsafe {
-        let r = bh / 2.0;
-        brush.SetColor(&rgba(0xFFFFFF, 0.11 * alpha));
-        target.FillRoundedRectangle(&rounded(bx, by, bw, bh, r), brush);
-        let fill_w = (bw * (pct / 100.0).clamp(0.0, 1.0)).max(bh);
-        let color = if pct > 85.0 { ACCENT_WARN } else { accent };
-        brush.SetColor(&rgba(color, 0.94 * alpha));
-        target.FillRoundedRectangle(&rounded(bx, by, fill_w, bh, r), brush);
-    };
-
-    unsafe {
-        // --- 0. SYSTEM HERO (LIVE CPU & RAM) ---
-        let (x, y, w, h) = tile_rect(0);
-        let (cpu, ram) = sysmon::summary();
-        draw_card(x, y, w, h, ACCENT_SYSTEM, 16.0);
-
-        // Icon badge kiri atas
-        let bx = x + 12.0;
-        let by = y + 12.0;
-        brush.SetColor(&rgba(ACCENT_SYSTEM, 0.96 * alpha));
-        target.FillRoundedRectangle(&rounded(bx, by, BADGE, BADGE, 9.0), brush);
-        brush.SetColor(&rgba(0x1E1B24, alpha));
-        draw_text(
-            "\u{E9D9}",
-            &fonts.icon_centered,
-            D2D_RECT_F {
-                left: bx,
-                top: by,
-                right: bx + BADGE,
-                bottom: by + BADGE,
-            },
-        );
-
-        // Pill "Live" kanan atas + titik indikator
-        let px = x + w - 58.0;
-        let py = y + 17.0;
-        brush.SetColor(&rgba(ACCENT_SYSTEM, 0.2 * alpha));
-        target.FillRoundedRectangle(&rounded(px, py, 46.0, 20.0, 10.0), brush);
-        brush.SetColor(&rgba(ACCENT_SYSTEM, alpha));
-        target.FillRoundedRectangle(&rounded(px + 8.0, py + 7.5, 5.0, 5.0, 2.5), brush);
-        draw_text(
-            "Live",
-            &fonts.tile_sub,
-            D2D_RECT_F {
-                left: px + 16.0,
-                top: py,
-                right: px + 44.0,
-                bottom: py + 20.0,
-            },
-        );
-
-        // Angka CPU besar + label
-        let cpu_str = format!("{cpu:.0}%");
-        brush.SetColor(&rgba(0xFFF6FA, alpha));
-        draw_text(
-            &cpu_str,
-            &fonts.hero,
-            D2D_RECT_F {
-                left: x + 12.0,
-                top: y + 52.0,
-                right: x + 98.0,
-                bottom: y + 86.0,
-            },
-        );
-        brush.SetColor(&rgba(0xC8C0D6, alpha));
-        draw_text(
-            "CPU",
-            &fonts.tile_sub,
-            D2D_RECT_F {
-                left: x + 94.0,
-                top: y + 63.0,
-                right: x + w - 12.0,
-                bottom: y + 82.0,
-            },
-        );
-        draw_bar(x + 12.0, y + 89.0, w - 24.0, 6.0, cpu, ACCENT_SYSTEM);
-
-        // Baris RAM live + bar kedua
-        brush.SetColor(&rgba(0xC8C0D6, alpha));
-        draw_text(
-            "RAM",
-            &fonts.tile_sub,
-            D2D_RECT_F {
-                left: x + 12.0,
-                top: y + 106.0,
-                right: x + 64.0,
-                bottom: y + 122.0,
-            },
-        );
-        let ram_str = format!("{ram:.0}%");
-        brush.SetColor(&rgba(0xFFF6FA, alpha));
-        draw_text(
-            &ram_str,
-            &fonts.tile_sub,
-            D2D_RECT_F {
-                left: x + w - 42.0,
-                top: y + 106.0,
-                right: x + w - 12.0,
-                bottom: y + 122.0,
-            },
-        );
-        draw_bar(x + 12.0, y + 126.0, w - 24.0, 5.0, ram, ACCENT_TIMER);
-
-        // --- 1..=6. COMPACT 3x2 BENTO GRID ---
-        let items = [
-            (1usize, "Clipboard", "History", "\u{E77F}", ACCENT_CLIP),
-            (2usize, "Notes", "Quick pad", "\u{E70B}", ACCENT_NOTES),
-            (3usize, "Timer", "Focus", "\u{E916}", ACCENT_TIMER),
-            (4usize, "Calc", "Math", "\u{E8EF}", ACCENT_CALC),
-            (5usize, "Pick", "Color hex", "\u{EF3C}", ACCENT_DROP),
-            (6usize, "Draw", "Sketch", "\u{E70F}", ACCENT_DRAW),
-        ];
-
-        for (idx, label, sub, glyph, accent) in items {
-            let (x, y, w, h) = tile_rect(idx);
-            draw_card(x, y, w, h, accent, 14.0);
-
-            let bx = x + 9.0;
-            let by = y + (h - BADGE) / 2.0;
-            brush.SetColor(&rgba(accent, 0.96 * alpha));
-            target.FillRoundedRectangle(&rounded(bx, by, BADGE, BADGE, 9.0), brush);
-            brush.SetColor(&rgba(0x1E1B24, alpha));
-            draw_text(
-                glyph,
-                &fonts.icon_centered,
-                D2D_RECT_F {
-                    left: bx,
-                    top: by,
-                    right: bx + BADGE,
-                    bottom: by + BADGE,
-                },
-            );
-
-            let tx = bx + BADGE + 8.0;
-            let tr = x + w - 6.0;
-            brush.SetColor(&rgba(0xFFF6FA, alpha));
-            draw_text(
-                label,
-                &fonts.tile_title,
-                D2D_RECT_F {
-                    left: tx,
-                    top: y + 18.0,
-                    right: tr,
-                    bottom: y + 36.0,
-                },
-            );
-            brush.SetColor(&rgba(0xC8C0D6, alpha));
-            draw_text(
-                sub,
-                &fonts.tile_sub,
-                D2D_RECT_F {
-                    left: tx,
-                    top: y + 36.0,
-                    right: tr,
-                    bottom: y + 52.0,
-                },
-            );
+    // apps
+    for (i, (label, glyph, accent)) in APPS.into_iter().enumerate() {
+        let (x, y, w, h) = tile_rect(i + 1);
+        let zone = fx::zone([x, y, w, h]);
+        let hot = zone.amount > 0.0;
+        fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
+        // hairline edge, like your reference
+        let [zx, zy, zw, zh] = zone.rect;
+        unsafe {
+            brush.SetColor(&rgba(0xFFFFFF, if hot { 0.16 } else { 0.07 } * alpha));
+            target.DrawRoundedRectangle(&rounded(zx, zy, zw, zh, 18.0), brush, 1.0, None);
         }
 
-        for i in 0..7 {
-            let (x, y, w, h) = tile_rect(i);
-            let radius = if i == 0 { 16.0 } else { 14.0 };
-            fx::zone([x, y, w, h]).glow(target, brush, radius, alpha);
+        // solid badge that lifts a little on hover
+        let lift = 3.0 * zone.amount;
+        let badge = [x + (w - 44.0) / 2.0, y + 17.0 - lift, 44.0, 44.0];
+        fill(badge, 22.0, accent, 1.0);
+
+        let (cx, cy) = (badge[0] + 22.0, badge[1] + 22.0);
+        unsafe {
+            target.SetTransform(&Matrix3x2 {
+                M11: 1.4,
+                M12: 0.0,
+                M21: 0.0,
+                M22: 1.4,
+                M31: cx * -0.4,
+                M32: cy * -0.4,
+            });
         }
+        text(glyph, &fonts.icon_centered, 0xFFFFFF, badge);
+        unsafe { target.SetTransform(&Matrix3x2::identity()) };
+
+        let color = if hot { INK } else { 0xD6CFE2 };
+        text(label, &fonts.body, color, [x, y + 70.0, w, 20.0]);
     }
+
+    // system bar
+    let (x, y, w, h) = tile_rect(0);
+    let zone = fx::zone([x, y, w, h]);
+    let hot = zone.amount > 0.0;
+    fill(zone.rect, 16.0, SURFACE, if hot { 1.0 } else { 0.6 });
+
+    let (cpu, ram) = sysmon::summary();
+    let half = (w - 28.0) / 2.0;
+    for (i, (name, pct, accent)) in [("CPU", cpu, ACCENT_SYSTEM), ("RAM", ram, ACCENT_RAM)]
+        .into_iter()
+        .enumerate()
+    {
+        let sx = x + half * i as f32;
+        let bar = half - 100.0;
+        let color = if pct > 85.0 { ACCENT_WARN } else { accent };
+        text(name, &fonts.mini_label, MUTED, [sx + 12.0, y, 34.0, h]);
+        fill([sx + 52.0, y + 19.0, bar, 6.0], 3.0, 0xFFFFFF, 0.1);
+        let filled = (bar * (pct / 100.0).clamp(0.0, 1.0)).max(6.0);
+        fill([sx + 52.0, y + 19.0, filled, 6.0], 3.0, color, 1.0);
+        text(
+            &format!("{pct:.0}%"),
+            &fonts.body,
+            INK,
+            [sx + 56.0 + bar, y, 42.0, h],
+        );
+    }
+    let chevron = if hot { INK } else { MUTED };
+    text(
+        "\u{E76C}",
+        &fonts.icon_centered,
+        chevron,
+        [x + w - 28.0, y, 20.0, h],
+    );
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
