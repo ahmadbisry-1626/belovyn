@@ -484,6 +484,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     app.render(hwnd);
+                    if calendar::animating() {
+                        animate(hwnd);
+                    }
                     handled = true;
                 } else if app.tab == 6 && app.open.value >= 0.9 {
                     screen_page::click(x, y);

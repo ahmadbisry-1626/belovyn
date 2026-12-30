@@ -32,7 +32,7 @@ const HEAD: f32 = 88.0;
 const DOW: f32 = 110.0;
 const ROWS_TOP: f32 = 127.0;
 const ROW: f32 = 20.5;
-const GLIDE_MS: f32 = 340.0;
+const FADE_MS: f32 = 140.0;
 
 const INK: u32 = 0xfff6fa;
 const MUTED: u32 = 0x9a93a8;
@@ -81,11 +81,8 @@ thread_local! {
     static NOTES: RefCell<HashMap<i64, String>> = RefCell::new(load_notes());
     static EDITING: Cell<Option<i64>> = const { Cell::new(None) };
     static BEFORE: RefCell<String> = RefCell::default(); // the note before editing, for Esc
-    // the selection blob: (from, to, started), each spot is (column, row)
-    static GLIDE: Cell<((f32, f32), (f32, f32), Option<Instant>)> =
-        const { Cell::new(((0.0, 0.0), (0.0, 0.0), None)) };
-    static SHOWN: Cell<(i64, i64)> = const { Cell::new((0, 0)) }; // month last drawn
-    static BLOB_BRUSH: RefCell<Option<([f32; 4], f32, ID2D1LinearGradientBrush)>> = const { RefCell::new(None) };
+    // selected day simple fade-in: (day_number, started)
+    static PICKED: Cell<(i64, Option<Instant>)> = const { Cell::new((0, None)) };
     static NOTE_LAYOUT: RefCell<Option<(String, f32, f32, IDWriteTextLayout)>> = const { RefCell::new(None) };
 }
 
@@ -351,45 +348,31 @@ fn next_holiday(cells: &[Day], after: i64) -> Option<Day> {
         .copied()
 }
 
-fn gliding() -> f32 {
+fn picked_progress() -> f32 {
     let ms = if crate::prefs::read(|p| p.animations) {
-        GLIDE_MS
+        FADE_MS
     } else {
         1.0
     };
-    GLIDE
+    PICKED
         .get()
-        .2
+        .1
         .map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
 }
 
 pub fn animating() -> bool {
-    gliding() < 1.0
+    picked_progress() < 1.0
 }
 
-// Where the blob is right now, as two spots it stretches between
-fn blob(goal: Option<(f32, f32)>, month: (i64, i64)) -> Option<[(f32, f32); 2]> {
-    let goal = goal?;
-    let (from, to, _) = GLIDE.get();
-    if SHOWN.replace(month) != month {
-        GLIDE.set((goal, goal, None)); // a new month: no flying across pages
-    } else if to != goal {
-        GLIDE.set((from_now(from, to), goal, Some(Instant::now())));
+// Tracks the selected day and returns its simple ease-out fade amount (0.35..=1)
+fn picked_fade(day: i64) -> f32 {
+    let (last, _) = PICKED.get();
+    if last != day {
+        PICKED.set((day, Some(Instant::now())));
     }
-    let (from, to, _) = GLIDE.get();
-    let t = gliding();
-    // the front runs ahead and the tail catches up, like jelly
-    let front = 1.0 - (1.0 - t).powi(4);
-    let tail = t * t * (3.0 - 2.0 * t);
-    let at = |p: f32| (from.0 + (to.0 - from.0) * p, from.1 + (to.1 - from.1) * p);
-    Some([at(front), at(tail)])
-}
-
-// The middle of the blob, so a quick second click starts from there
-fn from_now(from: (f32, f32), to: (f32, f32)) -> (f32, f32) {
-    let t = gliding();
-    let p = 1.0 - (1.0 - t).powi(3);
-    (from.0 + (to.0 - from.0) * p, from.1 + (to.1 - from.1) * p)
+    let t = picked_progress();
+    let ease = 1.0 - (1.0 - t).powi(3);
+    0.35 + 0.65 * ease
 }
 
 // "Today", "in 3 days", "2 days ago"
@@ -554,72 +537,18 @@ pub fn draw(
         panel(x, y, hw, hh, hh / 2.0, 0xffffff, 0.09 * hot.amount);
     }
 
-    let goal = cells.iter().position(|d| d.number == selected).map(spot);
-    let spots = blob(goal, (year, month));
-    let area = spots.map(|[a, b]| {
-        let (a, b) = (center(a), center(b));
-        [
-            a.0.min(b.0) - 18.0,
-            a.1.min(b.1) - 10.0,
-            a.0.max(b.0) + 18.0,
-            a.1.max(b.1) + 10.0,
-        ]
-    });
-    if let Some([left, top, right, bottom]) = area {
-        let shape = |grow: f32| {
-            rounded(
-                left - grow,
-                top - grow,
-                right - left + grow * 2.0,
-                bottom - top + grow * 2.0,
-                10.0 + grow,
-            )
-        };
-        unsafe {
-            // glow around it
-            for grow in [5.0, 2.5] {
-                brush.SetColor(&rgba(ACCENT, 0.10 * alpha));
-                target.FillRoundedRectangle(&shape(grow), brush);
-            }
-            let key = [left, top, right, bottom];
-            let gradient = BLOB_BRUSH.with_borrow_mut(|cache| {
-                if let Some((ck, ca, b)) = cache.as_ref()
-                    && ck.iter().zip(key).all(|(a, b)| (*a - b).abs() < 0.05)
-                    && (*ca - alpha).abs() < 0.01
-                {
-                    return Some(b.clone());
-                }
-                let stop = |position, color| D2D1_GRADIENT_STOP {
-                    position,
-                    color: rgba(color, alpha),
-                };
-                let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2 { X: left, Y: top },
-                    endPoint: Vector2 {
-                        X: right,
-                        Y: bottom,
-                    },
-                };
-                let created = target
-                    .CreateGradientStopCollection(
-                        &[stop(0.0, ACCENT), stop(1.0, PINK)],
-                        D2D1_GAMMA_2_2,
-                        D2D1_EXTEND_MODE_CLAMP,
-                    )
-                    .and_then(|stops| target.CreateLinearGradientBrush(&ends, None, &stops))
-                    .ok()?;
-                *cache = Some((key, alpha, created.clone()));
-                Some(created)
-            });
-            if let Some(gradient) = gradient {
-                target.FillRoundedRectangle(&shape(0.0), &gradient);
-            }
-        }
+    let fade = picked_fade(selected);
+    let chosen = cells.iter().position(|d| d.number == selected).map(spot);
+    if let Some(pos) = chosen {
+        let (cx, cy) = center(pos);
+        let [left, top, pw, ph] = [cx - 18.0, cy - 10.0, 36.0, 20.0];
+        panel(left - 2.5, top - 2.5, pw + 5.0, ph + 5.0, 12.5, ACCENT, 0.12 * fade);
+        panel(left, top, pw, ph, 10.0, ACCENT, 0.96 * fade);
     }
 
     for (i, day) in cells.iter().enumerate() {
         let (cx, cy) = center(spot(i));
-        let covered = area.is_some_and(|[l, t, r, b]| (l..r).contains(&cx) && (t..b).contains(&cy));
+        let covered = day.number == selected;
         let sunday = weekday(day.number) == 0;
         let color = if covered {
             DARK
