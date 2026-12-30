@@ -263,6 +263,7 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
 
     if OPEN.get().is_some() {
         if x < 90.0 && (86.0..108.0).contains(&y) {
+            timers::finish();
             OPEN.set(None);
         } else {
             match OPEN.get() {
@@ -294,15 +295,28 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
     }
 }
 
-// The calculator accepts typing
+// The calculator and the timer input accept typing
 pub fn typing() -> bool {
-    OPEN.get() == Some(4)
+    OPEN.get() == Some(4) || (OPEN.get() == Some(3) && timers::editing())
+}
+
+pub fn key(c: char) -> bool {
+    match OPEN.get() {
+        Some(3) => timers::key(c),
+        _ => calculator::key(c),
+    }
+}
+
+pub fn show_timer() {
+    OPEN.set(Some(3));
+    timers::show_timer();
 }
 
 pub fn scroll(down: bool) {
     match OPEN.get() {
         Some(1) => clipboard::scroll(down),
         Some(2) => notes::scroll(down),
+        Some(3) => timers::scroll(down),
         _ => {}
     }
 }

@@ -46,7 +46,13 @@ impl State {
     // The notification shown in the notch, with the time it has left
     pub fn alert(&self) -> Option<(&Item, Duration)> {
         let (item, since) = self.alert.as_ref()?;
-        let shown = Duration::from_secs(crate::prefs::read(|p| p.alert_secs).into());
+        // Belovyn's own alerts (id 0) stay longer, so a finished timer isn't missed
+        let secs = if item.id == 0 {
+            20
+        } else {
+            crate::prefs::read(|p| p.alert_secs)
+        };
+        let shown = Duration::from_secs(secs.into());
         Some((item, shown.checked_sub(since.elapsed())?))
     }
 }
@@ -81,6 +87,16 @@ pub fn announce(title: &str, body: &str) {
     };
     state().alert = Some((item, Instant::now()));
 }
+// Closes Belovyn's own alert once it's been seen
+pub fn acknowledge() -> bool {
+    let mut state = state();
+    let own = state.alert().is_some_and(|(item, _)| item.id == 0);
+    if own {
+        state.alert = None;
+    }
+    own
+}
+
 pub fn dismiss(id: u32) {
     state().items.retain(|i| i.id != id);
     if let Some(tx) = SENDER.get() {

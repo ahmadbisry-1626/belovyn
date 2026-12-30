@@ -1,5 +1,5 @@
 use crate::{
-    animate, lyrics, media, media_page, notifs,
+    animate, lyrics, media, media_page, notifs, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::{cell::Cell, time::Instant};
@@ -135,9 +135,15 @@ fn measure(fonts: &Fonts, text: &str) -> f32 {
 
 // Called before each frame: picks the width and books the next lyric line
 pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
-    let wanted = content_text().map_or(IDLE, |text| {
-        (measure(fonts, &text) + CHROME).ceil().clamp(MIN, MAX)
-    });
+    let clock = timers::live().filter(|_| notifs::state().alert().is_none());
+    let wanted = match clock {
+        // fixed widths, so the notch doesn't wobble every second
+        Some(live) if live.timer.is_some() && live.stopwatch.is_some() => 232.0,
+        Some(_) => MIN,
+        None => content_text().map_or(IDLE, |text| {
+            (measure(fonts, &text) + CHROME).ceil().clamp(MIN, MAX)
+        }),
+    };
     if (SIZE.get().1 - wanted).abs() > 0.5 {
         SIZE.set((current(), wanted, Some(Instant::now())));
         animate(hwnd);
@@ -148,7 +154,10 @@ pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
     let alert = notifs::state()
         .alert()
         .map(|(_, left)| left.as_millis() as u32 + 20);
-    let next = [lyric, alert].into_iter().flatten().min();
+    let next = [lyric, alert, timers::next_tick()]
+        .into_iter()
+        .flatten()
+        .min();
     unsafe {
         match next.filter(|_| IsWindowVisible(hwnd).as_bool()) {
             Some(ms) => {
@@ -180,6 +189,12 @@ pub fn draw(
     if alpha == 0.0 {
         return;
     }
+    if notifs::state().alert().is_none()
+        && let Some(live) = timers::live()
+    {
+        draw_clock(target, brush, fonts, &live, alpha);
+        return;
+    }
     let Some(content) = content() else { return };
     let line = content.text;
     if content.alert {
@@ -199,6 +214,18 @@ pub fn draw(
     }
     if let Some(pixels) = &content.image {
         media_page::cover_art(target, pixels, &cover, alpha);
+    } else if content.alert {
+        unsafe {
+            brush.SetColor(&rgba(0x6ee7a0, alpha));
+            target.DrawText(
+                &utf16("\u{EA8F}"),
+                &fonts.icon_centered,
+                &cover.rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
     }
 
     let clip = D2D_RECT_F {
@@ -223,5 +250,53 @@ pub fn draw(
             DWRITE_MEASURING_MODE_NATURAL,
         );
         target.PopAxisAlignedClip();
+    }
+}
+
+fn draw_clock(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    fonts: &Fonts,
+    live: &timers::Live,
+    alpha: f32,
+) {
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, left: f32, width: f32| unsafe {
+        brush.SetColor(&rgba(color, alpha));
+        let area = D2D_RECT_F {
+            left,
+            top: 0.0,
+            right: left + width,
+            bottom: 45.0,
+        };
+        target.DrawText(
+            &utf16(s),
+            format,
+            &area,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    };
+    if let Some((line, progress)) = &live.timer {
+        timers::ring(target, brush, (28.0, 22.5), 9.0, *progress, alpha);
+        text(line, &fonts.body, timers::BLUE, 44.0, 48.0);
+    }
+    if let Some(line) = &live.stopwatch {
+        // sits beside the timer, or takes its place when alone
+        let shift = if live.timer.is_some() { 84.0 } else { 0.0 };
+        text(
+            "\u{E916}",
+            &fonts.icon_centered,
+            timers::BUTTER,
+            18.0 + shift,
+            20.0,
+        );
+        text(line, &fonts.body, timers::BUTTER, 44.0 + shift, 48.0);
+    }
+    if live.timer.is_some() && live.stopwatch.is_some() {
+        unsafe {
+            brush.SetColor(&rgba(0xffffff, 0.14 * alpha));
+            target.FillRoundedRectangle(&rounded(97.0, 14.5, 1.0, 16.0, 0.5), brush);
+        }
     }
 }

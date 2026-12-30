@@ -146,6 +146,7 @@ impl App {
     fn set_tab(&mut self, hwnd: HWND, tab: usize) {
         calendar::finish();
         weather::finish();
+        timers::finish();
         self.tab = tab;
         self.pill.go(tab as f32);
         notif_page::settle();
@@ -171,6 +172,8 @@ impl App {
         if to == 0.0 {
             calendar::finish();
             weather::finish();
+            timers::leave();
+            notifs::acknowledge();
         }
         self.open.go(to);
         animate(hwnd);
@@ -338,7 +341,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let handle = match app.tab {
                 4 => calendar::key,
                 5 => weather::key,
-                _ => calculator::key,
+                _ => tools::key,
             };
             if app.typing(hwnd) && typed.is_some_and(handle) {
                 app.render(hwnd);
@@ -374,7 +377,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     && app.tab != 2
                     && notif_page::peek_hit(x, y, app.width())
                 {
-                    app.set_tab(hwnd, 2);
+                    // the timer's alert leads to the timer, others to the list
+                    if notifs::acknowledge() {
+                        tools::show_timer();
+                        app.set_tab(hwnd, 0);
+                    } else {
+                        app.set_tab(hwnd, 2);
+                    }
                     handled = true;
                 } else if let Some(tab) = app.tab_at(lp) {
                     app.set_tab(hwnd, tab);
@@ -457,9 +466,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         // song changed, or the next lyric line is due
-        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER => {
-            with_app(|app| app.render(hwnd))
-        }
+        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER => with_app(|app| app.render(hwnd)),
         notifs::WM_NOTIF => with_app(|app| {
             app.render(hwnd);
             if app.tab == 2 && app.open.value > 0.0 && notif_page::animating() {
