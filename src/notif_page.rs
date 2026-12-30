@@ -607,6 +607,9 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         OPEN.with_borrow_mut(|open| {
             *open = (count > 1).then_some((app_id, title));
         });
+    } else {
+        open_app(&app_id);
+        ids.into_iter().for_each(notifs::dismiss);
     }
 }
 
@@ -683,4 +686,22 @@ pub fn scroll(down: bool) {
         state.scroll.saturating_sub(1)
     }
     .min(last);
+}
+
+fn open_app(app_id: &str) {
+    use windows::{
+        Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        core::{HSTRING, PCWSTR, w},
+    };
+    let path = HSTRING::from(format!(r"shell:AppsFolder\{app_id}"));
+    unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            &path,
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
