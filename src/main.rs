@@ -53,6 +53,7 @@ const OPEN_MS: f32 = 450.0;
 const TAB_MS: f32 = 280.0;
 const BLINK_MS: f32 = 380.0;
 const LOOK_MS: f32 = 600.0;
+const OPEN_SETTINGS: usize = 0x5E77; // timer id
 
 // A value that eases toward a target
 struct Tween {
@@ -108,6 +109,7 @@ struct App {
     tab: usize,
     hover: Option<usize>,
     blink: Option<Instant>,
+    dismissed: Option<Instant>,
 }
 
 thread_local!(static APP: RefCell<Option<App>> = const { RefCell::new(None) });
@@ -327,7 +329,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_TIMER if wp.0 == fx::ALIVE => with_app(|app| app.render(hwnd)),
         WM_MOUSEMOVE => with_app(|app| {
             track_leave(hwnd);
-            if system::hover(hwnd, app.open.to > 0.0) {
+            // ignore the cursor while the island is still shrinking away from it
+            let closing = app
+                .dismissed
+                .is_some_and(|t| t.elapsed().as_secs_f32() * 1000.0 < OPEN_MS + 150.0);
+            if !closing && system::hover(hwnd, app.open.to > 0.0) {
                 app.set_open(hwnd, 1.0);
             }
             app.set_hover(hwnd, app.tab_at(lp));
@@ -417,7 +423,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f32::from((lp.0 >> 16) as i16) / scale,
                 );
                 if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
-                    settings::open();
+                    // shrink to the notch before settings takes over
+                    system::stop_hover(hwnd);
+                    app.set_hover(hwnd, None);
+                    app.dismissed = Some(Instant::now());
+                    app.set_open(hwnd, 0.0);
+                    unsafe { SetTimer(Some(hwnd), OPEN_SETTINGS, OPEN_MS as u32, None) };
                     handled = true;
                 } else if app.open.value >= 0.9
                     && app.tab != 2
@@ -628,6 +639,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.render(hwnd);
             }
         }),
+        WM_TIMER if wp.0 == OPEN_SETTINGS => {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), OPEN_SETTINGS);
+            }
+            settings::open();
+        }
 
         // drawn twice: moving to another screen can change the DPI
         settings::WM_SETTINGS => with_app(|app| {
@@ -707,6 +724,7 @@ fn main() -> Result<()> {
             tab: 0,
             hover: None,
             blink: None,
+            dismissed: None,
         };
         app.render(hwnd);
         APP.with(|cell| *cell.borrow_mut() = Some(app));

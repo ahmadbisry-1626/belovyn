@@ -412,6 +412,9 @@ fn draw_thumb(
 }
 
 pub fn capture() {
+    if !crate::prefs::read(|p| p.clipboard_on) {
+        return;
+    }
     let Some(entry) = read_entry() else {
         return;
     };
@@ -435,6 +438,19 @@ pub fn capture() {
     });
 
     OFFSET.set(0);
+}
+
+pub fn count() -> usize {
+    ITEMS.with_borrow(Vec::len)
+}
+
+pub fn clear_all() {
+    ITEMS.with_borrow_mut(|items| {
+        items.clear();
+        save(items);
+    });
+    OFFSET.set(0);
+    LAST_COPIED.set(None);
 }
 
 fn truncate(text: &str, max: usize) -> String {

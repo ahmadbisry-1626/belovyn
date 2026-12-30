@@ -74,6 +74,20 @@ pub fn state() -> MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// a readable name for a muted app
+pub fn app_name(id: &str) -> String {
+    if let Some(item) = state().items.iter().find(|i| i.app_id == id) {
+        return item.app.clone();
+    }
+    let base = id.split('!').next().unwrap_or(id);
+    let base = base
+        .split('_')
+        .next()
+        .unwrap_or(base)
+        .trim_end_matches(".exe");
+    base.rsplit(['\\', '.']).next().unwrap_or(base).to_string()
+}
+
 // Belovyn's own alert (timer): shown in the notch, never listed
 pub fn announce(title: &str, body: &str) {
     let item = Item {

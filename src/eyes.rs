@@ -174,6 +174,9 @@ fn act_time() -> f32 {
 }
 
 fn antic() -> Option<Mood> {
+    if !prefs::read(|p| p.antics) {
+        return None;
+    }
     let idle = idle_ms();
     let away = idle.checked_sub(BORED_AFTER)?;
     if idle > SLEEP_AFTER {

@@ -19,6 +19,8 @@ pub struct Prefs {
     pub animations: bool,
     pub lyrics: bool,
     pub fullscreen_hide: bool,
+    pub clipboard_on: bool,
+    pub antics: bool,
 }
 
 static PREFS: Mutex<Option<Prefs>> = Mutex::new(None);
@@ -60,6 +62,8 @@ fn load() -> Prefs {
         animations: flag("Animations", true),
         lyrics: flag("Lyrics", true),
         fullscreen_hide: flag("FullscreenHide", true),
+        clipboard_on: flag("ClipboardOn", true),
+        antics: flag("Antics", true),
     }
 }
 
@@ -98,6 +102,8 @@ pub fn update(f: impl FnOnce(&mut Prefs)) {
         ("Animations", u32::from(p.animations)),
         ("Lyrics", u32::from(p.lyrics)),
         ("FullscreenHide", u32::from(p.fullscreen_hide)),
+        ("ClipboardOn", u32::from(p.clipboard_on)),
+        ("Antics", u32::from(p.antics)),
     ];
 
     for (name, value) in numbers {
