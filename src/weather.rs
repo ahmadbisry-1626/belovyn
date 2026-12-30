@@ -156,7 +156,6 @@ struct CachedResult {
 
 struct CachedView {
     version: u64,
-    fahrenheit: bool,
     has_place: bool,
     city: Vec<u16>,
     unit: Vec<u16>,
@@ -1155,7 +1154,6 @@ fn ensure_cache() {
 
         CachedView {
             version: ver,
-            fahrenheit: f,
             has_place: s.place.is_some(),
             city: s.place.as_ref().map(|p| utf16(&p.name)).unwrap_or_default(),
             unit: utf16(if f { "°F" } else { "°C" }),
