@@ -3,7 +3,10 @@ use std::{cell::Cell, f32::consts::PI, time::Instant};
 use windows::Win32::{
     Foundation::{HWND, POINT},
     Graphics::Direct2D::*,
-    System::SystemInformation::GetTickCount,
+    System::{
+        Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS},
+        SystemInformation::{GetLocalTime, GetTickCount},
+    },
     UI::{
         HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
@@ -26,6 +29,19 @@ const WINK: f32 = 0.9;
 const FOCUS: f32 = 1.5; // how long after the last key
 const WAIT: f32 = 6.0; // looks around until this long after the last key
 const CHEER: f32 = 3.0;
+const AMBER: u32 = 0xffd08a;
+const GULP: f32 = 1.6;
+const CHARGED: f32 = 2.5;
+const YAWN: f32 = 2.5;
+const BORED_AFTER: u32 = 20_000; // ms
+const WELCOME: f32 = 2.0;
+const ACTS: [Mood; 5] = [
+    Mood::LookAround,
+    Mood::Whistle,
+    Mood::Roll,
+    Mood::Sneeze,
+    Mood::Peekaboo,
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mood {
@@ -41,6 +57,18 @@ enum Mood {
     Worried,
     Waiting,
     Dizzy,
+    Hungry,
+    Gulp,
+    Charged,
+    Tired,
+    Yawn,
+    LookAround,
+    Whistle,
+    Roll,
+    Sneeze,
+    Peekaboo,
+    Dream,
+    Welcome,
 }
 
 thread_local! {
@@ -56,6 +84,13 @@ thread_local! {
     static EYE: Cell<((f32, f32), Option<Instant>)> = const { Cell::new(((0.0, 0.0), None)) };
     static DELETES: Cell<u32> = const { Cell::new(0) };
     static CHEERED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static GULPED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PLUGGED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static CHECKED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static POWER: Cell<Option<(bool, bool)>> = const { Cell::new(None) }; // plugged, low
+    static SLEPT: Cell<bool> = const { Cell::new(false) };
+    static WOKE: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 pub fn wink() {
@@ -71,6 +106,33 @@ pub fn typed(erase: bool) {
     };
     DELETES.set(if erase { streak + 1 } else { 0 });
     TYPED.set((Some(Instant::now()), keys.wrapping_add(1)));
+}
+
+pub fn drag(on: bool) {
+    DRAGGING.set(on);
+}
+
+pub fn gulp() {
+    DRAGGING.set(false);
+    GULPED.set(Some(Instant::now()));
+}
+
+// a cheap look at the battery every few seconds
+fn check_power() {
+    if within(CHECKED.get(), 5.0) {
+        return;
+    }
+    CHECKED.set(Some(Instant::now()));
+    let mut status = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+        return;
+    }
+    let plugged = status.ACLineStatus == 1;
+    let low = status.ACLineStatus == 0 && status.BatteryLifePercent <= 20;
+    if plugged && POWER.get().is_some_and(|p| !p.0) {
+        PLUGGED.set(Some(Instant::now()));
+    }
+    POWER.set(Some((plugged, low)));
 }
 
 pub fn cheer() {
@@ -106,10 +168,38 @@ fn idle_ms() -> u32 {
     }
 }
 
+// seconds into the current act
+fn act_time() -> f32 {
+    (idle_ms().saturating_sub(BORED_AFTER) % 9000) as f32 / 1000.0
+}
+
+fn antic() -> Option<Mood> {
+    let idle = idle_ms();
+    let away = idle.checked_sub(BORED_AFTER)?;
+    if idle > SLEEP_AFTER {
+        return (away % 15_000 < 4_000).then_some(Mood::Dream);
+    }
+    (away % 9000 < 3000).then(|| ACTS[(away / 9000) as usize % ACTS.len()])
+}
+
+fn track_sleep() {
+    if idle_ms() > SLEEP_AFTER {
+        SLEPT.set(true);
+    } else if SLEPT.replace(false) {
+        WOKE.set(Some(Instant::now()));
+    }
+}
+
 // The first match wins
 fn mood() -> Mood {
     if within(CHEERED.get(), CHEER) {
         return Mood::Dizzy;
+    }
+    if DRAGGING.get() {
+        return Mood::Hungry;
+    }
+    if within(GULPED.get(), GULP) {
+        return Mood::Gulp;
     }
     if let Some(age) = alert_age() {
         return if age < SURPRISE {
@@ -118,8 +208,17 @@ fn mood() -> Mood {
             Mood::Happy
         };
     }
+    if within(WOKE.get(), WELCOME) {
+        return if within(WOKE.get(), 0.8) {
+            Mood::Welcome
+        } else {
+            Mood::Charged
+        };
+    }
     let last_key = TYPED.get().0;
-    if within(COPIED.get(), WINK) {
+    if within(PLUGGED.get(), CHARGED) {
+        Mood::Charged
+    } else if within(COPIED.get(), WINK) {
         Mood::Wink
     } else if within(last_key, FOCUS) {
         if DELETES.get() >= 6 {
@@ -138,8 +237,14 @@ fn mood() -> Mood {
         } else {
             Mood::Music
         }
+    } else if POWER.get().is_some_and(|p| p.1) {
+        Mood::Tired
+    } else if let Some(act) = antic() {
+        act
     } else if idle_ms() > SLEEP_AFTER {
         Mood::Sleepy
+    } else if unsafe { GetLocalTime() }.wHour < 5 && fx::seconds() % 20.0 < YAWN {
+        Mood::Yawn
     } else {
         Mood::Awake
     }
@@ -147,7 +252,14 @@ fn mood() -> Mood {
 
 fn shut(mood: Mood) -> f32 {
     match mood {
-        Mood::Loved | Mood::Happy | Mood::Music | Mood::Sleepy => 1.0,
+        Mood::Loved
+        | Mood::Happy
+        | Mood::Music
+        | Mood::Sleepy
+        | Mood::Gulp
+        | Mood::Charged
+        | Mood::Yawn
+        | Mood::Dream => 1.0,
         _ => 0.0,
     }
 }
@@ -178,6 +290,8 @@ fn watch(hwnd: HWND) {
 // Runs on the eye timer. True when the island needs a redraw.
 pub fn tick(hwnd: HWND, open: bool) -> bool {
     watch(hwnd);
+    check_power();
+    track_sleep();
     let mood = mood();
     let (x, y) = GAZE.get();
     let now = (
@@ -193,10 +307,22 @@ pub fn tick(hwnd: HWND, open: bool) -> bool {
             Mood::Sleepy => !SKIP.replace(!SKIP.get()), // half speed while asleep
             _ => false,
         };
-    // these move even while the island is open
     let lively = matches!(
         mood,
-        Mood::Surprised | Mood::Worried | Mood::Waiting | Mood::Dizzy
+        Mood::Surprised
+            | Mood::Worried
+            | Mood::Waiting
+            | Mood::Dizzy
+            | Mood::Hungry
+            | Mood::Gulp
+            | Mood::Yawn
+            | Mood::LookAround
+            | Mood::Whistle
+            | Mood::Roll
+            | Mood::Sneeze
+            | Mood::Peekaboo
+            | Mood::Dream
+            | Mood::Welcome
     );
     let (ex, ey) = EYE.get().0;
     let chasing = prefs::read(|p| p.eyes) == 0 && (x - ex).hypot(y - ey) > 0.01;
@@ -257,14 +383,31 @@ pub fn draw(
     // calm and still eyes only react to messages
     let mood = match (mode, mood()) {
         (0, mood) => mood,
-        (_, mood @ (Mood::Surprised | Mood::Happy | Mood::Dizzy)) => mood,
+        (
+            _,
+            mood @ (Mood::Surprised
+            | Mood::Happy
+            | Mood::Dizzy
+            | Mood::Hungry
+            | Mood::Gulp
+            | Mood::Charged
+            | Mood::Tired),
+        ) => mood,
         _ => Mood::Awake,
     };
+    let act = act_time();
     let goal = match mood {
+        Mood::LookAround => ((act * 2.6).sin(), 0.4),
+        Mood::Roll => {
+            let a = act / 3.0 * 2.0 * PI;
+            (a.sin() * 0.8, 0.4 - a.cos() * 0.6)
+        }
+        Mood::Whistle => (0.5, 0.1),
         // look down at the text, drifting along as you type
         Mood::Focused | Mood::Worried => (((TYPED.get().1 % 8) as f32 - 3.5) * 0.07, 1.0),
         Mood::Waiting => ((fx::seconds() * 2.0).sin() * 0.5, 0.4),
         Mood::Surprised => (0.0, 0.4),
+        Mood::Tired => (0.0, 0.8),
         _ if mode == 0 => GAZE.get(),
         _ => (0.0, 0.4),
     };
@@ -324,7 +467,7 @@ pub fn draw(
         // squint while darting, lids lower a bit when looking down
         let squint = 1.0 - (travel * 0.6).min(0.35) - (gaze.1 - 0.4).max(0.0) * 0.3;
 
-        if mood == Mood::Dizzy {
+        if mood == Mood::Dizzy || (mood == Mood::Sneeze && act >= 1.8) {
             // > <
             for i in -12..=12 {
                 let p = i as f32 / 12.0;
@@ -340,9 +483,16 @@ pub fn draw(
                 WHITE,
                 1.0,
             );
-        } else if lid > 0.6 || (mood == Mood::Wink && side > 0.0) {
+        } else if lid > 0.6
+            || (mood == Mood::Wink && side > 0.0)
+            || (mood == Mood::Peekaboo && (side > 0.0) == (act < 1.5))
+        {
             // closed eyes: ^ when happy, a soft U asleep
-            let curve = if mood == Mood::Sleepy { -2.6 } else { 4.2 };
+            let curve = if matches!(mood, Mood::Sleepy | Mood::Yawn | Mood::Dream) {
+                -2.6
+            } else {
+                4.2
+            };
             for i in -24..=24 {
                 let p = i as f32 / 24.0;
                 let px = x + p * 4.6;
@@ -365,7 +515,7 @@ pub fn draw(
                 1.0,
             );
             stroke((x + side * 3.8, y), (x + side * 7.0, y - 0.2), WHITE, 1.0);
-        } else if mood == Mood::Surprised {
+        } else if matches!(mood, Mood::Surprised | Mood::Hungry | Mood::Welcome) {
             // big round eyes with a sparkle
             let r = 6.0 * blink;
             if glow {
@@ -374,10 +524,11 @@ pub fn draw(
             fill(x, y, r, r, WHITE, 1.0);
             fill(x + 1.8, y - 2.0, 1.8, 1.8, DARK, 1.0);
         } else {
-            let (wide, short) = if mood == Mood::Focused {
-                (1.1, 0.65)
-            } else {
-                (1.0, 1.0)
+            let (wide, short, color) = match mood {
+                Mood::Focused => (1.1, 0.65, WHITE),
+                Mood::Tired => (1.0, 0.4, AMBER),
+                Mood::Sneeze => (1.0, 1.0 - act / 1.8 * 0.7, WHITE),
+                _ => (1.0, 1.0, WHITE),
             };
             let w = 8.0 * wide * (1.0 + (1.0 - blink) * 0.3);
             let h = (13.0 * short * squint * blink * (1.0 - lid)).max(1.8);
@@ -385,8 +536,27 @@ pub fn draw(
                 capsule(x, y, w + 6.0, h + 6.0, halo, 0.08);
                 capsule(x, y, w + 3.0, h + 3.0, halo, 0.14);
             }
-            capsule(x, y, w, h, WHITE, 1.0);
+            capsule(x, y, w, h, color, 1.0);
         }
+    }
+
+    let mouth = match mood {
+        Mood::Whistle => Some((1.8, 1.8)),
+        Mood::Sneeze if act < 1.8 => Some((2.5, act * 1.8)),
+        Mood::Hungry => Some((3.0, 3.2 + (t * 6.0).sin() * 0.6)),
+        Mood::Gulp => Some((3.5, 1.0 + (t * 14.0).sin().abs() * 2.0)),
+        Mood::Yawn => Some((3.0, 1.0 + (t % 20.0 / YAWN * PI).sin().max(0.0) * 3.5)),
+        _ => None,
+    };
+    if let Some((rx, ry)) = mouth {
+        fill(
+            center + look + gaze.0 * 5.0,
+            middle + bob + 11.0,
+            rx,
+            ry,
+            WHITE,
+            1.0,
+        );
     }
 
     let shine = ((blink - 1.0) * 6.0).clamp(0.0, 1.0) * collapsed;
@@ -396,6 +566,22 @@ pub fn draw(
         let s = 2.0 + shine * 2.0;
         stroke((x - s, y), (x + s, y), WHITE, shine);
         stroke((x, y - s), (x, y + s), WHITE, shine);
+    }
+
+    if mood == Mood::Whistle && collapsed > 0.0 {
+        let p = (act / 1.5).fract();
+        let (x, y) = (center + 21.0 + p * 4.0, 29.0 - p * 18.0);
+        let a = (p * PI).sin() * collapsed;
+        fill(x, y, 2.3, 1.8, GLOW, a);
+        stroke((x + 1.8, y), (x + 1.8, y - 7.0), GLOW, a);
+    }
+    if mood == Mood::Dream && collapsed > 0.0 {
+        for i in 0..3 {
+            let p = (t / 2.5 + i as f32 / 3.0).fract();
+            let (x, y) = (center + 18.0 + p * 8.0, 28.0 - p * 20.0);
+            let r = 1.0 + p * 2.5;
+            fill(x, y, r, r, SLEEPY, (p * PI).sin() * collapsed);
+        }
     }
 
     // z's float up while asleep

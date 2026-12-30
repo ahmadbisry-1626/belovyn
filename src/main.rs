@@ -486,13 +486,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             match wp.0 {
                 dragdrop::ENTER => {
                     system::stop_hover(hwnd);
+                    eyes::drag(true);
                     if app.tab != 3 {
                         app.set_tab(hwnd, 3);
                     }
                     app.set_open(hwnd, 1.0);
                 }
-                dragdrop::LEAVE => app.set_open(hwnd, 0.0),
-                _ => track_leave(hwnd), // dropped: stay open until the cursor leaves
+                dragdrop::LEAVE => {
+                    eyes::drag(false);
+                    app.set_open(hwnd, 0.0);
+                }
+                _ => {
+                    eyes::gulp();
+                    track_leave(hwnd); // dropped: stay open until the cursor leaves
+                }
             }
             animate(hwnd);
             app.render(hwnd);
