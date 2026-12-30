@@ -32,9 +32,6 @@ const DARK: u32 = 0x1E1B24;
 const MUTED: u32 = 0x9A93A8;
 const CHIP: u32 = 0x2B2635;
 const PAD: f32 = 16.0;
-const SIDE: f32 = 168.0; // left edge of the controls
-const CX: f32 = PAD + 64.0; // dial center
-const CY: f32 = 181.0;
 const MAX_SECS: u64 = 99 * 60 + 59;
 const PRESETS: [(u64, &str); 5] = [
     (30, "30s"),
@@ -43,7 +40,7 @@ const PRESETS: [(u64, &str); 5] = [
     (600, "10m"),
     (1500, "25m"),
 ];
-const STEPS: [(i64, &str); 4] = [(-60, "−1m"), (-10, "−10s"), (10, "+10s"), (60, "+1m")];
+const STEPS: [(i64, &str); 4] = [(-60, "−1m"), (10, "+10s"), (60, "+1m"), (300, "+5m")];
 
 // Time banked so far, plus the running stretch
 #[derive(Clone, Copy)]
@@ -160,7 +157,15 @@ pub fn key(c: char) -> bool {
     match c {
         '0'..='9' => EDIT.set(Some((typed * 10 + c as u32 - '0' as u32) % 10_000)),
         '\u{8}' => EDIT.set(Some(typed / 10)),
-        '\r' => finish(),
+        '\r' => {
+            finish();
+            let mut clock = COUNTDOWN.get();
+            if !clock.running() {
+                clock.toggle();
+                COUNTDOWN.set(clock);
+                book_alarm();
+            }
+        }
         '\u{1b}' => EDIT.set(None),
         _ => return false,
     }
@@ -170,13 +175,13 @@ pub fn key(c: char) -> bool {
 // Wheel over the minutes or the seconds, while the timer is idle
 pub fn scroll(down: bool) {
     let (x, y) = fx::mouse_pos();
-    let over_dial = (x - CX).hypot(y - CY) < 62.0;
-    if STOPWATCH_MODE.get() || !over_dial || !COUNTDOWN.get().elapsed().is_zero() {
+    let over_digits = (PAD + 20.0..PAD + 160.0).contains(&x) && (130.0..182.0).contains(&y);
+    if STOPWATCH_MODE.get() || !over_digits || !COUNTDOWN.get().elapsed().is_zero() {
         return;
     }
     finish();
     DONE.set(false);
-    let step = if x < CX { 60 } else { 1 };
+    let step = if x < PAD + 90.0 { 60 } else { 1 };
     let secs = LENGTH.get().as_secs();
     set_length(if down {
         secs.saturating_sub(step)
@@ -322,103 +327,99 @@ fn buttons(width: f32) -> Vec<Button> {
     let stopwatch = STOPWATCH_MODE.get();
     let tab = |on: bool| if on { Look::Active } else { Look::Tab };
     let right = width - PAD;
-    let mut list = Vec::with_capacity(16);
-    list.push(button(
-        [right - 158.0, 90.0, 66.0, 16.0],
-        Action::Mode(false),
-        "",
-        "Timer",
-        tab(!stopwatch),
-        true,
-    ));
-    list.push(button(
-        [right - 90.0, 90.0, 88.0, 16.0],
-        Action::Mode(true),
-        "",
-        "Stopwatch",
-        tab(stopwatch),
-        true,
-    ));
-
-    let w = right - SIDE;
     let clock = if stopwatch {
         STOPWATCH.get()
     } else {
         COUNTDOWN.get()
     };
     let used = !clock.elapsed().is_zero();
-    let (icon, label) = match (clock.running(), used) {
-        (true, _) => ("\u{E769}", "Pause"),
-        (false, true) => ("\u{E768}", "Resume"),
-        _ if !stopwatch && DONE.get() => ("\u{E72C}", "Repeat"),
-        _ => ("\u{E768}", "Start"),
+    let icon = match (clock.running(), used) {
+        (true, _) => "\u{E769}",
+        (false, false) if !stopwatch && DONE.get() => "\u{E72C}",
+        _ => "\u{E768}",
     };
-    let second = [SIDE, 202.0, 110.0, 40.0];
-    let main = [SIDE + 118.0, 202.0, w - 118.0, 40.0];
-    list.push(button(
-        main,
-        Action::Start,
-        icon,
-        label,
-        Look::Primary,
-        true,
-    ));
+
+    let mut list = vec![
+        button(
+            [right - 168.0, 90.0, 70.0, 16.0],
+            Action::Mode(false),
+            "",
+            "Timer",
+            tab(!stopwatch),
+            true,
+        ),
+        button(
+            [right - 94.0, 90.0, 92.0, 16.0],
+            Action::Mode(true),
+            "",
+            "Stopwatch",
+            tab(stopwatch),
+            true,
+        ),
+        button(
+            [right - 72.0, 134.0, 56.0, 56.0],
+            Action::Start,
+            icon,
+            "",
+            Look::Primary,
+            true,
+        ),
+    ];
+    let second = [right - 124.0, 142.0, 40.0, 40.0];
     if stopwatch && clock.running() {
         list.push(button(
             second,
             Action::Lap,
             "\u{E7C1}",
-            "Lap",
+            "",
             Look::Chip,
             true,
         ));
-    } else {
+    } else if used {
         list.push(button(
             second,
             Action::Reset,
             "\u{E72C}",
-            "Reset",
+            "",
             Look::Chip,
-            used,
+            true,
         ));
     }
     if stopwatch {
         return list;
     }
 
+    // idle: pick a time. running or paused: adjust it
     let length = LENGTH.get().as_secs();
-    let chip = (w - 6.0 * 4.0) / 5.0;
-    for (i, &(secs, label)) in PRESETS.iter().enumerate() {
-        let rect = [SIDE + (chip + 6.0) * i as f32, 120.0, chip, 32.0];
-        let look = if length == secs {
-            Look::Active
-        } else {
-            Look::Chip
-        };
-        // a running timer can't be replaced by accident
+    let w = right - PAD;
+    if used {
+        let chip = (w - 6.0 * 3.0) / 4.0;
+        for (i, &(secs, label)) in STEPS.iter().enumerate() {
+            let rect = [PAD + (chip + 6.0) * i as f32, 216.0, chip, 28.0];
+            let ok = if secs < 0 {
+                countdown_secs() > secs.unsigned_abs()
+            } else {
+                length < MAX_SECS
+            };
+            list.push(button(rect, Action::Step(secs), "", label, Look::Chip, ok));
+        }
+    } else {
+        let chip = (w - 6.0 * 4.0) / 5.0;
+        for (i, &(secs, label)) in PRESETS.iter().enumerate() {
+            let rect = [PAD + (chip + 6.0) * i as f32, 216.0, chip, 28.0];
+            let look = if length == secs {
+                Look::Active
+            } else {
+                Look::Chip
+            };
+            list.push(button(rect, Action::Preset(secs), "", label, look, true));
+        }
+    }
+    // the big digits are the input
+    for x in [PAD + 22.0, PAD + 98.0] {
+        let rect = [x, 130.0, 60.0, 52.0];
         list.push(button(
             rect,
-            Action::Preset(secs),
-            "",
-            label,
-            look,
-            !clock.running(),
-        ));
-    }
-    let step = (w - 6.0 * 3.0) / 4.0;
-    for (i, &(secs, label)) in STEPS.iter().enumerate() {
-        let rect = [SIDE + (step + 6.0) * i as f32, 158.0, step, 32.0];
-        let ok = if secs < 0 {
-            countdown_secs() > secs.unsigned_abs()
-        } else {
-            length < MAX_SECS
-        };
-        list.push(button(rect, Action::Step(secs), "", label, Look::Chip, ok));
-    }
-    // the minutes and seconds in the dial are the input
-    for x in [CX - 38.0, CX + 1.0] {
-        list.push(button(
-            [x, CY - 20.0, 37.0, 30.0],
             Action::Edit,
             "",
             "",
@@ -486,86 +487,68 @@ pub fn draw(
         BLUE
     };
     let used = !clock.elapsed().is_zero();
-
-    // header: Back and title on the left, mode switch on the right
     let right = width - PAD;
+
+    // header
     fill([PAD, 88.0, 62.0, 20.0], 10.0, CHIP, 1.0);
     text("‹ Back", &fonts.mini_label, INK, PAD + 31.0, 98.0, 1.0);
-    text(
-        if stopwatch { "Stopwatch" } else { "Timer" },
-        &fonts.body,
-        INK,
-        PAD + 104.0,
-        98.0,
-        1.0,
-    );
-    fill([right - 160.0, 88.0, 160.0, 20.0], 10.0, CHIP, 1.0);
+    fill([right - 170.0, 88.0, 170.0, 20.0], 10.0, CHIP, 1.0);
 
-    // dial: 60 ticks that drain (timer) or sweep (stopwatch)
+    // the card drains as time runs out
+    let card = [PAD, 116.0, right - PAD, 92.0];
+    fill(card, 22.0, CHIP, 0.65);
     let rem = remaining();
+    let left = if done {
+        1.0
+    } else if stopwatch || !used {
+        0.0
+    } else {
+        ((rem.as_secs_f64() / LENGTH.get().as_secs_f64() * 60.0).ceil() / 60.0) as f32
+    };
+    if left > 0.0 {
+        unsafe {
+            let clip = D2D_RECT_F {
+                left: PAD,
+                top: 116.0,
+                right: PAD + (right - PAD) * left,
+                bottom: 208.0,
+            };
+            target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            fill(card, 22.0, tint, 0.18);
+            target.PopAxisAlignedClip();
+        }
+    }
+
+    // digits
     let secs = if stopwatch {
         watch.elapsed().as_secs()
     } else {
         rem.as_millis().div_ceil(1000) as u64
     };
-    let lit = if stopwatch {
-        if used { secs % 60 + 1 } else { 0 }
-    } else {
-        (rem.as_secs_f64() / LENGTH.get().as_secs_f64() * 60.0).ceil() as u64
-    };
-    let mut was_lit = None;
-    for i in 0..60u64 {
-        let (sin, cos) = (i as f32 / 60.0 * TAU).sin_cos();
-        let is_lit = i < lit || done;
-        let head = clock.running() && i + 1 == lit;
-        let inner = if head { 50.0 } else { 55.0 };
-        let point = |r: f32| Vector2 {
-            X: CX + r * sin,
-            Y: CY - r * cos,
-        };
-        unsafe {
-            if was_lit != Some(is_lit) {
-                if is_lit {
-                    brush.SetColor(&rgba(tint, alpha));
-                } else {
-                    brush.SetColor(&rgba(0xFFFFFF, 0.1 * alpha));
-                }
-                was_lit = Some(is_lit);
-            }
-            target.DrawLine(
-                point(inner),
-                point(62.0),
-                brush,
-                if head { 3.0 } else { 2.0 },
-                None,
-            );
-        }
-    }
-
-    // digits, with minutes and seconds as separate targets
     let edit = EDIT.get();
     let shown = match edit {
         Some(t) if t > 0 => [t / 100, t % 100].map(u64::from),
         _ => [secs / 60, secs % 60],
     };
     let (mx, my) = fx::mouse_pos();
-    for (value, x) in shown.into_iter().zip([CX - 19.5, CX + 19.5]) {
-        let tile = [x - 18.0, CY - 20.0, 36.0, 30.0];
+    for (value, x) in shown.into_iter().zip([PAD + 52.0, PAD + 128.0]) {
+        let tile = [x - 30.0, 130.0, 60.0, 52.0];
         let hover = !stopwatch
             && !countdown.running()
-            && (mx - x).abs() < 18.0
-            && (my - CY + 5.0).abs() < 15.0;
+            && (mx - x).abs() < 30.0
+            && (my - 156.0).abs() < 26.0;
         if edit.is_some() {
-            fill(tile, 8.0, BLUE, 0.2);
+            fill(tile, 14.0, BLUE, 0.2);
         } else if hover {
-            fill(tile, 8.0, 0xFFFFFF, 0.08);
+            fill(tile, 14.0, 0xFFFFFF, 0.08);
         }
         let color = if edit == Some(0) { MUTED } else { INK };
-        text(&format!("{value:02}"), &fonts.body, color, x, CY - 5.0, 2.2);
+        text(&format!("{value:02}"), &fonts.body, color, x, 156.0, 3.6);
     }
-    text(":", &fonts.body, MUTED, CX, CY - 7.0, 2.2);
+    text(":", &fonts.body, MUTED, PAD + 90.0, 153.0, 3.0);
+
     let caption = if edit.is_some() {
-        "type, then Enter".to_string()
+        "press Enter to start".to_string()
     } else if done {
         "time's up".to_string()
     } else if clock.running() {
@@ -579,21 +562,15 @@ pub fn draw(
     } else if stopwatch {
         "ready".to_string()
     } else {
-        "click to type".to_string()
+        "click to type, scroll to adjust".to_string()
     };
-    text(
-        &caption,
-        &fonts.mini_label,
-        if done { MINT } else { MUTED },
-        CX,
-        CY + 22.0,
-        1.0,
-    );
+    let color = if done { MINT } else { MUTED };
+    text(&caption, &fonts.mini_label, color, PAD + 90.0, 194.0, 1.0);
 
     for b in buttons(width) {
         if matches!(b.action, Action::Edit) {
             if b.enabled {
-                fx::zone(b.rect); // hand cursor and hover redraw
+                fx::zone(b.rect);
             }
             continue;
         }
@@ -606,24 +583,23 @@ pub fn draw(
             Look::Active => (tint, 0.2, tint),
             Look::Primary => (tint, 1.0, DARK),
         };
-        let radius = if h < 24.0 { h / 2.0 } else { 12.0 };
-        fill([x, y, w, h], radius, bg, a);
+        fill([x, y, w, h], h / 2.0, bg, a);
         if let Some(hot) = hot {
-            hot.glow(target, brush, radius, alpha);
+            hot.glow(target, brush, h / 2.0, alpha);
         }
         let (mid, center) = (x + w / 2.0, y + h / 2.0);
         if b.icon.is_empty() {
             text(b.label, &fonts.body, ink, mid, center, 1.0);
         } else {
-            text(b.icon, &fonts.icon_centered, ink, mid - 26.0, center, 1.0);
-            text(b.label, &fonts.body, ink, mid + 8.0, center, 1.0);
+            let scale = if b.look == Look::Primary { 1.3 } else { 1.0 };
+            text(b.icon, &fonts.icon_centered, ink, mid, center, scale);
         }
     }
 
     // a dot marks a clock still running on the other tab
     for (running, x) in [
-        (countdown.running(), right - 154.0),
-        (watch.running(), right - 86.0),
+        (countdown.running() && stopwatch, right - 165.0),
+        (watch.running() && !stopwatch, right - 90.0),
     ] {
         if running {
             fill([x, 95.5, 5.0, 5.0], 2.5, MINT, 1.0);
@@ -632,46 +608,28 @@ pub fn draw(
 
     if stopwatch {
         LAPS.with_borrow(|laps| {
-            let mid = (SIDE + right) / 2.0;
             if laps.is_empty() {
-                fill([SIDE, 120.0, right - SIDE, 72.0], 12.0, CHIP, 0.5);
+                let mid = width / 2.0;
                 text(
-                    "Press Lap to record splits",
-                    &fonts.body,
+                    "Laps show up here",
+                    &fonts.mini_label,
                     MUTED,
                     mid,
-                    156.0,
+                    230.0,
                     1.0,
                 );
             }
+            let chip = (right - PAD - 12.0) / 3.0;
             // newest three
-            for (row, i) in (0..laps.len()).rev().take(3).enumerate() {
-                let y = 120.0 + 25.0 * row as f32;
-                fill(
-                    [SIDE, y, right - SIDE, 22.0],
-                    8.0,
-                    CHIP,
-                    if row == 0 { 1.0 } else { 0.5 },
-                );
+            for (slot, i) in (0..laps.len()).rev().take(3).enumerate() {
+                let x = PAD + (chip + 6.0) * slot as f32;
                 let before = if i == 0 { Duration::ZERO } else { laps[i - 1] };
-                let split = format!("+{}", clock_text((laps[i] - before).as_secs()));
-                text(
-                    &format!("Lap {}", i + 1),
-                    &fonts.body,
-                    MUTED,
-                    SIDE + 36.0,
-                    y + 11.0,
-                    1.0,
-                );
-                text(&split, &fonts.body, BUTTER, mid, y + 11.0, 1.0);
-                text(
-                    &clock_text(laps[i].as_secs()),
-                    &fonts.body,
-                    INK,
-                    right - 36.0,
-                    y + 11.0,
-                    1.0,
-                );
+                let split = clock_text((laps[i] - before).as_secs());
+                let label = format!("Lap {}   +{split}", i + 1);
+                let a = if slot == 0 { 1.0 } else { 0.5 };
+                fill([x, 216.0, chip, 28.0], 14.0, CHIP, a);
+                let color = if slot == 0 { BUTTER } else { MUTED };
+                text(&label, &fonts.body, color, x + chip / 2.0, 230.0, 1.0);
             }
         });
     }
