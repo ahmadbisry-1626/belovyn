@@ -376,6 +376,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 _ => tools::key,
             };
             if app.typing(hwnd) && typed.is_some_and(handle) {
+                eyes::typed(matches!(wp.0, 0x08 | 0x7F));
                 app.render(hwnd);
                 if notes::animating() {
                     animate(hwnd);
@@ -532,15 +533,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_CLIPBOARDUPDATE => {
             clipboard::capture();
-            with_app(|app| {
-                if app.tab == 0 && app.open.value > 0.0 {
-                    app.render(hwnd);
-                }
-            });
+            eyes::wink();
+            with_app(|app| app.render(hwnd));
         }
         WM_TIMER if wp.0 == notch::LYRIC => with_app(|app| app.render(hwnd)),
         WM_TIMER if wp.0 == timers::ALARM => with_app(|app| {
             timers::alarm();
+            eyes::cheer();
             app.render(hwnd);
         }),
         WM_TIMER if wp.0 == timers::REFRESH => with_app(|app| {
