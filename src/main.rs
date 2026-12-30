@@ -102,6 +102,7 @@ struct App {
     pill: Tween, // position of the tab highlight
     look: Tween, // how far the eyes glance sideways
     wide: Tween, // 1 = the panel is stretched for the Calendar
+    tall: Tween, // 1 = the panel is stretched downward for Alerts
     tab: usize,
     hover: Option<usize>,
     blink: Option<Instant>,
@@ -155,6 +156,10 @@ impl App {
         if self.wide.to != wide {
             self.wide.go(wide);
         }
+        let tall = if tab == 2 { 1.0 } else { 0.0 };
+        if self.tall.to != tall {
+            self.tall.go(tall);
+        }
         animate(hwnd);
         self.frame(hwnd);
     }
@@ -201,6 +206,7 @@ impl App {
     fn frame(&mut self, hwnd: HWND) {
         self.open.step(OPEN_MS, overshoot);
         self.pill.step(TAB_MS, ease_out);
+        self.tall.step(TAB_MS, ease_out);
         self.wide.step(TAB_MS, ease_out);
         self.look.step(LOOK_MS, ease_out);
 
@@ -213,7 +219,7 @@ impl App {
 
         self.render(hwnd);
 
-        let tweening = [&self.open, &self.pill, &self.wide, &self.look]
+        let tweening = [&self.open, &self.pill, &self.wide, &self.tall, &self.look]
             .iter()
             .any(|t| t.start.is_some());
         let moving = tweening
@@ -239,6 +245,7 @@ impl App {
             eye,
             look: self.look.value,
             pill: self.pill.value,
+            tall: self.tall.value,
             wide: self.wide.value,
             tab: self.tab,
             hover: self.hover,
@@ -526,9 +533,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             None => {}
         },
         // shutdown or logoff: give Windows its popups back
-        WM_ENDSESSION if wp.0 != 0 => banners::restore_all(),
+        WM_ENDSESSION if wp.0 != 0 => shutdown(),
         WM_DESTROY => unsafe {
-            banners::restore_all();
+            shutdown();
             system::unwatch_fullscreen(hwnd);
             tray::remove(hwnd);
             PostQuitMessage(0);
@@ -536,6 +543,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
     LRESULT(0)
+}
+
+fn shutdown() {
+    banners::restore_all();
+    prefs::reset();
+}
+
+// Ctrl+C or a closed terminal never reaches WM_DESTROY
+unsafe extern "system" fn on_console_close(_: u32) -> windows::core::BOOL {
+    shutdown();
+    false.into() // let Windows end the process as usual
 }
 
 fn main() -> Result<()> {
@@ -570,6 +588,7 @@ fn main() -> Result<()> {
             open: Tween::ZERO,
             pill: Tween::ZERO,
             look: Tween::ZERO,
+            tall: Tween::ZERO,
             wide: Tween::ZERO,
             tab: 0,
             hover: None,
@@ -585,6 +604,8 @@ fn main() -> Result<()> {
         weather::start(hwnd);
         dragdrop::register(hwnd)?;
         eyedropper::init(hwnd);
+        let _ =
+            windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_close), true);
         banners::apply();
         notifs::start(hwnd);
 

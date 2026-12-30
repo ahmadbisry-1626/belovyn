@@ -1,21 +1,173 @@
 use crate::{
-    banners,
-    media_page::cover_art,
-    notifs, prefs,
+    banners, fx,
+    media_page::build_cover_brush,
+    notifs::{self, Item},
+    prefs,
     ui::{Fonts, rgba, rounded, utf16},
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::LPARAM,
-    Graphics::{
-        Direct2D::{Common::*, *},
-        DirectWrite::*,
-    },
+    Graphics::{Direct2D::*, DirectWrite::*},
 };
+use windows_numerics::{Matrix3x2, Vector2};
 
 const PAD: f32 = 16.0;
-const TOP: f32 = 110.0; // first row
-const ROW: f32 = 40.0;
-const ROWS: usize = 3;
+const HEAD: f32 = 86.0;
+const TOP: f32 = 114.0;
+const ROW: f32 = 46.0;
+const ROW_H: f32 = 42.0;
+const ROWS: usize = 5;
+
+const INK: u32 = 0xFFF6FA;
+const MUTED: u32 = 0x9A93A8;
+const ACCENT: u32 = 0xD8BBFF;
+const MINT: u32 = 0x9DF3C4;
+const RED: u32 = 0xFF8A94;
+const AVATARS: [u32; 5] = [0xD8BBFF, 0xFFB3D9, 0x9DF3C4, 0x9ED8FF, 0xFFD98A];
+
+type LayoutKey = (String, usize, u32, i32);
+
+thread_local! {
+    static LAYOUTS: RefCell<HashMap<LayoutKey, IDWriteTextLayout>> = RefCell::new(HashMap::new());
+        static OPEN: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
+    static ICONS: RefCell<HashMap<usize, ID2D1BitmapBrush>> = RefCell::new(HashMap::new());
+}
+
+// ---- shared by draw and click ----
+
+fn popups_rect(width: f32) -> [f32; 4] {
+    [width - PAD - 158.0, HEAD, 76.0, 22.0]
+}
+
+fn privacy_rect(width: f32) -> [f32; 4] {
+    [width - PAD - 76.0, HEAD, 76.0, 22.0]
+}
+
+fn clear_rect(width: f32) -> [f32; 4] {
+    [width - PAD - 224.0, HEAD, 58.0, 22.0]
+}
+
+fn row_rect(row: usize, width: f32) -> [f32; 4] {
+    [PAD, TOP + ROW * row as f32, width - PAD * 2.0, ROW_H]
+}
+
+fn bell_rect(row: usize, width: f32) -> [f32; 4] {
+    [width - PAD - 62.0, TOP + ROW * row as f32 + 9.0, 24.0, 24.0]
+}
+
+fn close_rect(row: usize, width: f32) -> [f32; 4] {
+    [width - PAD - 32.0, TOP + ROW * row as f32 + 9.0, 24.0, 24.0]
+}
+
+fn contains([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
+    (x..x + w).contains(&px) && (y..y + h).contains(&py)
+}
+
+// One card per notification: (index, 1)
+fn stacks(items: &[Item]) -> Vec<(usize, usize)> {
+    (0..items.len()).map(|i| (i, 1)).collect()
+}
+
+// Stacks, with the opened one spread out. Count 0 marks the card that closes it
+fn rows(items: &[Item]) -> Vec<(usize, usize)> {
+    let mut list = stacks(items);
+    OPEN.with_borrow(|open| {
+        let Some((app, title)) = open else { return };
+        let same = |m: &Item| m.app_id == *app && m.title == *title;
+        let Some(at) = list.iter().position(|&(i, n)| n > 1 && same(&items[i])) else {
+            return;
+        };
+        let spread = items
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| same(m))
+            .enumerate()
+            .map(|(n, (i, _))| (i, usize::from(n > 0)));
+        list.splice(at..=at, spread);
+    });
+    list
+}
+
+fn age(time: i64) -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    match (now - time).max(0) {
+        0..60 => "now".into(),
+        s @ 60..3600 => format!("{}m", s / 60),
+        s @ 3600..86400 => format!("{}h", s / 3600),
+        s => format!("{}d", s / 86400),
+    }
+}
+
+// Single line with "…", cached so hovering never lays text out again
+fn layout(
+    fonts: &Fonts,
+    s: &str,
+    format: &IDWriteTextFormat,
+    w: f32,
+    h: f32,
+    align: DWRITE_TEXT_ALIGNMENT,
+) -> Option<IDWriteTextLayout> {
+    let key = (
+        s.to_string(),
+        format as *const _ as usize,
+        w.to_bits(),
+        align.0,
+    );
+    LAYOUTS.with_borrow_mut(|cache| {
+        if let Some(found) = cache.get(&key) {
+            return Some(found.clone());
+        }
+        let made = unsafe {
+            let made = fonts
+                .dwrite
+                .CreateTextLayout(&utf16(&s.replace(['\r', '\n'], " ")), format, w, h)
+                .ok()?;
+            made.SetTextAlignment(align).ok()?;
+            let dots = fonts.dwrite.CreateEllipsisTrimmingSign(format).ok()?;
+            let trim = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            };
+            made.SetTrimming(&trim, &dots).ok()?;
+            made
+        };
+        if cache.len() > 96 {
+            cache.clear();
+        }
+        cache.insert(key, made.clone());
+        Some(made)
+    })
+}
+
+fn app_icon(target: &ID2D1RenderTarget, pixels: &[u8], shape: &D2D1_ROUNDED_RECT, alpha: f32) {
+    ICONS.with_borrow_mut(|cache| {
+        let key = pixels.as_ptr() as usize;
+        if !cache.contains_key(&key) {
+            let side = shape.rect.right - shape.rect.left;
+            let Some(brush) = build_cover_brush(target, pixels, side) else {
+                return;
+            };
+            if cache.len() > 32 {
+                cache.clear();
+            }
+            cache.insert(key, brush);
+        }
+        if let Some(brush) = cache.get(&key) {
+            unsafe {
+                brush.SetTransform(&Matrix3x2::translation(shape.rect.left, shape.rect.top));
+                brush.SetOpacity(alpha);
+                target.FillRoundedRectangle(shape, brush);
+            }
+        }
+    });
+}
 
 pub fn draw(
     target: &ID2D1RenderTarget,
@@ -24,149 +176,278 @@ pub fn draw(
     width: f32,
     alpha: f32,
 ) {
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| unsafe {
-        let [left, top, right, bottom] = rect;
-        brush.SetColor(&rgba(color, alpha));
-        target.DrawText(
-            &utf16(s),
-            format,
-            &D2D_RECT_F {
-                left,
-                top,
-                right,
-                bottom,
-            },
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+    let text = |s: &str,
+                format: &IDWriteTextFormat,
+                align: DWRITE_TEXT_ALIGNMENT,
+                color: u32,
+                [x, y, w, h]: [f32; 4]| {
+        let Some(made) = layout(fonts, s, format, w, h, align) else {
+            return;
+        };
+        unsafe {
+            brush.SetColor(&rgba(color, alpha));
+            target.DrawTextLayout(
+                Vector2 { X: x, Y: y },
+                &made,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
     };
-    let fill = |shape: D2D1_ROUNDED_RECT, color: u32, opacity: f32| unsafe {
-        brush.SetColor(&rgba(color, opacity * alpha));
-        target.FillRoundedRectangle(&shape, brush);
+    let fill = |[x, y, w, h]: [f32; 4], radius: f32, color: u32, a: f32| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
     };
+    let button = |rect: [f32; 4], color: u32, a: f32| {
+        let hot = fx::zone(rect);
+        fill(hot.rect, 11.0, color, a + 0.08 * hot.amount);
+        hot.glow(target, brush, 11.0, alpha);
+    };
+    let left = DWRITE_TEXT_ALIGNMENT_LEADING;
+    let right = DWRITE_TEXT_ALIGNMENT_TRAILING;
+    let center = DWRITE_TEXT_ALIGNMENT_CENTER;
 
     let mut state = notifs::state();
     state.unread = false;
-    let right = width - PAD;
     let (hide, privacy, muted) = prefs::read(|p| (p.hide_popups, p.privacy, p.muted.clone()));
-    let toggle = |on| if on { 0x8bdfff } else { 0x777777 };
-    let popups = if hide {
-        "Popups: hidden"
-    } else {
-        "Popups: shown"
-    };
-    let private = if privacy {
-        "Privacy: on"
-    } else {
-        "Privacy: off"
-    };
+    let cards = rows(&state.items);
+
+    // ---- header ----
     text(
-        popups,
-        &fonts.date,
-        toggle(hide),
-        [PAD, 90.0, PAD + 100.0, 108.0],
+        "Notifications",
+        &fonts.time,
+        left,
+        INK,
+        [PAD + 2.0, HEAD, 110.0, 22.0],
     );
-    text(
-        private,
-        &fonts.date,
-        toggle(privacy),
-        [PAD + 110.0, 90.0, PAD + 200.0, 108.0],
-    );
-    if state.items.is_empty() {
+    if !cards.is_empty() {
+        let mut size = DWRITE_TEXT_METRICS::default();
+        if let Some(title) = layout(fonts, "Notifications", &fonts.time, 110.0, 22.0, left) {
+            unsafe {
+                let _ = title.GetMetrics(&mut size);
+            }
+        }
+        let badge = [PAD + 8.0 + size.width, HEAD + 3.0, 22.0, 16.0];
+        fill(badge, 8.0, ACCENT, 0.22);
         text(
-            "No notifications",
+            &state.items.len().to_string(),
+            &fonts.tile_sub,
+            center,
+            ACCENT,
+            badge,
+        );
+    }
+    for (rect, icon, label, on) in [
+        (popups_rect(width), "\u{E8BD}", "Popups", !hide),
+        (privacy_rect(width), "\u{E72E}", "Privacy", privacy),
+    ] {
+        let color = if on { MINT } else { MUTED };
+        button(
+            rect,
+            if on { MINT } else { 0xFFFFFF },
+            if on { 0.14 } else { 0.05 },
+        );
+        let [x, y, w, h] = rect;
+        text(
+            icon,
+            &fonts.icon_centered,
+            center,
+            color,
+            [x + 6.0, y, 18.0, h],
+        );
+        text(
+            label,
+            &fonts.tile_title,
+            center,
+            color,
+            [x + 22.0, y, w - 26.0, h],
+        );
+    }
+
+    if cards.is_empty() {
+        let mid = width / 2.0;
+        let circle = [mid - 32.0, 180.0, 64.0, 64.0];
+        fill([mid - 44.0, 168.0, 88.0, 88.0], 44.0, ACCENT, 0.06);
+        fill(circle, 32.0, ACCENT, 0.14);
+        text("\u{EA8F}", &fonts.icon_centered, center, ACCENT, circle);
+        text(
+            "All caught up",
+            &fonts.time,
+            center,
+            INK,
+            [PAD, 268.0, width - PAD * 2.0, 22.0],
+        );
+        text(
+            "New notifications will land here",
             &fonts.date,
-            0x888888,
-            [PAD, 140.0, right, 180.0],
+            center,
+            MUTED,
+            [PAD, 290.0, width - PAD * 2.0, 18.0],
         );
         return;
     }
+    button(clear_rect(width), RED, 0.10);
     text(
         "Clear all",
-        &fonts.date,
-        0x8bdfff,
-        [right - 46.0, 90.0, right, 108.0],
+        &fonts.tile_title,
+        center,
+        RED,
+        clear_rect(width),
     );
 
-    for (row, item) in state.items.iter().skip(state.scroll).take(ROWS).enumerate() {
-        let y = TOP + ROW * row as f32;
-        fill(rounded(PAD, y, right - PAD, ROW - 4.0, 9.0), 0xffffff, 0.05);
-        let icon = rounded(PAD + 8.0, y + 6.0, 24.0, 24.0, 7.0);
-        fill(icon, 0xffffff, 0.08);
+    // ---- cards ----
+    let first = state.scroll.min(cards.len().saturating_sub(ROWS));
+    state.scroll = first;
+    for (row, &(index, count)) in cards.iter().skip(first).take(ROWS).enumerate() {
+        let item = &state.items[index];
+        let rect = row_rect(row, width);
+        let [x, y, w, _] = rect;
+        fx::zone(rect); // redraws when the mouse enters or leaves
+        let hovered = contains(rect, fx::mouse_pos());
+        fill(rect, 14.0, 0xFFFFFF, if hovered { 0.09 } else { 0.045 });
+
+        let icon = [x + 8.0, y + 6.0, 30.0, 30.0];
+        let shape = rounded(icon[0], icon[1], icon[2], icon[3], 9.0);
         if let Some(pixels) = &item.icon {
-            cover_art(target, pixels, &icon, alpha);
+            app_icon(target, pixels, &shape, alpha);
+        } else {
+            let pick = item.app.bytes().map(usize::from).sum::<usize>() % AVATARS.len();
+            fill(icon, 9.0, AVATARS[pick], 0.22);
+            let initial: String = item
+                .app
+                .chars()
+                .take(1)
+                .flat_map(char::to_uppercase)
+                .collect();
+            text(&initial, &fonts.time, center, AVATARS[pick], icon);
         }
-        let heading = format!("{} · {}", item.app, item.title);
+
+        let tx = x + 48.0;
         text(
-            &heading,
-            &fonts.date,
-            0xffffff,
-            [PAD + 42.0, y + 3.0, right - 58.0, y + 19.0],
+            &item.title,
+            &fonts.tile_title,
+            left,
+            INK,
+            [tx, y + 4.0, w - 176.0, 17.0],
         );
         text(
             &item.body,
             &fonts.date,
-            0x999999,
-            [PAD + 42.0, y + 18.0, right - 58.0, y + 33.0],
+            left,
+            MUTED,
+            [tx, y + 21.0, w - 164.0, 17.0],
         );
-        let (bell, color) = if muted.contains(&item.app_id) {
-            ("\u{E7ED}", 0xf0a070)
+
+        if hovered {
+            let quiet = muted.contains(&item.app_id);
+            for (rect, icon, color) in [
+                (
+                    bell_rect(row, width),
+                    if quiet { "\u{E7ED}" } else { "\u{EA8F}" },
+                    if quiet { 0xFFB38A } else { INK },
+                ),
+                (close_rect(row, width), "\u{E711}", RED),
+            ] {
+                button(rect, 0xFFFFFF, 0.08);
+                text(icon, &fonts.icon_centered, center, color, rect);
+            }
         } else {
-            ("\u{EA8F}", 0x777777)
-        };
-        text(
-            bell,
-            &fonts.icon,
-            color,
-            [right - 48.0, y + 8.0, right - 34.0, y + 28.0],
-        );
-        text(
-            "\u{E711}",
-            &fonts.icon,
-            0x777777,
-            [right - 22.0, y + 8.0, right - 8.0, y + 28.0],
-        );
+            let meta = if item.time > 0 {
+                format!("{}  ·  {}", item.app, age(item.time))
+            } else {
+                item.app.clone()
+            };
+            text(
+                &meta,
+                &fonts.tile_sub,
+                right,
+                MUTED,
+                [x + w - 120.0, y + 4.0, 110.0, 17.0],
+            );
+        }
+
+        if count != 1 {
+            let shift = if hovered { 108.0 } else { 44.0 };
+            let badge = [x + w - shift, y + 23.0, 34.0, 14.0];
+            let label = if count == 0 {
+                "Less".to_string()
+            } else {
+                format!("+{}", count - 1)
+            };
+            fill(badge, 7.0, ACCENT, 0.22);
+            text(&label, &fonts.tile_sub, center, ACCENT, badge);
+        }
+    }
+
+    // slim scrollbar
+    if cards.len() > ROWS {
+        let track = ROW * ROWS as f32 - 4.0;
+        let thumb = (track * ROWS as f32 / cards.len() as f32).max(18.0);
+        let at = first as f32 / (cards.len() - ROWS) as f32 * (track - thumb);
+        fill([width - 9.0, TOP + at, 3.0, thumb], 1.5, ACCENT, 0.5);
     }
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
-    let x = f32::from(lp.0 as i16) / scale;
-    let y = f32::from((lp.0 >> 16) as i16) / scale;
-    let right = width - PAD;
+    let at = (
+        f32::from(lp.0 as i16) / scale,
+        f32::from((lp.0 >> 16) as i16) / scale,
+    );
 
-    if (90.0..108.0).contains(&y) {
-        if x >= right - 52.0 {
-            notifs::clear();
-        } else if (PAD..PAD + 100.0).contains(&x) {
-            prefs::update(|p| p.hide_popups = !p.hide_popups);
-            banners::apply();
-        } else if (PAD + 110.0..PAD + 200.0).contains(&x) {
-            prefs::update(|p| p.privacy = !p.privacy);
-        }
-    } else if y >= TOP && x >= right - 56.0 && x <= right {
-        let row = ((y - TOP) / ROW) as usize;
-        let picked = {
-            let state = notifs::state();
-            let item = state.items.get(state.scroll + row).filter(|_| row < ROWS);
-            item.map(|i| (i.id, i.app_id.clone()))
+    if contains(popups_rect(width), at) {
+        prefs::update(|p| p.hide_popups = !p.hide_popups);
+        banners::apply();
+        return;
+    }
+    if contains(privacy_rect(width), at) {
+        prefs::update(|p| p.privacy = !p.privacy);
+        return;
+    }
+    if contains(clear_rect(width), at) {
+        notifs::clear();
+        return;
+    }
+
+    let Some(row) = (0..ROWS).find(|&row| contains(row_rect(row, width), at)) else {
+        return;
+    };
+    let (app_id, title, ids, count) = {
+        let state = notifs::state();
+        let cards = rows(&state.items);
+        let first = state.scroll.min(cards.len().saturating_sub(ROWS));
+        let Some(&(index, count)) = cards.get(first + row) else {
+            return;
         };
-        let Some((id, app_id)) = picked else { return };
-        if x >= right - 28.0 {
-            notifs::dismiss(id);
-        } else {
-            // bell: mute or unmute this app
-            prefs::update(|p| match p.muted.iter().position(|m| *m == app_id) {
-                Some(i) => drop(p.muted.remove(i)),
-                None => p.muted.push(app_id),
-            });
-        }
+        let top = &state.items[index];
+        // a closed stack is dismissed as a whole, an opened one message by message
+        let ids: Vec<u32> = state
+            .items
+            .iter()
+            .filter(|i| {
+                i.id == top.id || (count > 1 && i.app_id == top.app_id && i.title == top.title)
+            })
+            .map(|i| i.id)
+            .collect();
+        (top.app_id.clone(), top.title.clone(), ids, count)
+    };
+
+    if contains(close_rect(row, width), at) {
+        ids.into_iter().for_each(notifs::dismiss);
+    } else if contains(bell_rect(row, width), at) {
+        prefs::update(|p| match p.muted.iter().position(|m| *m == app_id) {
+            Some(i) => drop(p.muted.remove(i)),
+            None => p.muted.push(app_id),
+        });
+    } else if count != 1 {
+        OPEN.with_borrow_mut(|open| {
+            *open = (count > 1).then_some((app_id, title));
+        });
     }
 }
 
 pub fn scroll(down: bool) {
     let mut state = notifs::state();
-    let last = state.items.len().saturating_sub(ROWS);
+    let last = rows(&state.items).len().saturating_sub(ROWS);
     state.scroll = if down {
         state.scroll + 1
     } else {

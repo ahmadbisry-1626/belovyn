@@ -31,6 +31,7 @@ use windows::{
     },
     core::{BOOL, HSTRING, Result, h},
 };
+use windows_numerics::{Matrix3x2, Vector2};
 use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 pub const WM_WEATHER: u32 = WM_APP + 21;
@@ -52,14 +53,34 @@ const RED: u32 = 0xFF8A94;
 const PAD: f32 = 16.0;
 const TOP: f32 = 88.0;
 const CARD_H: f32 = 160.0;
-const LEFT_W: f32 = 258.0;
+const LEFT_W: f32 = 236.0;
+const DAY_Y: f32 = 190.0;
+
+fn city_rect() -> [f32; 4] {
+    [PAD + 12.0, TOP + 10.0, LEFT_W - 66.0, 22.0]
+}
+
+fn unit_rect() -> [f32; 4] {
+    [PAD + LEFT_W - 48.0, TOP + 10.0, 36.0, 22.0]
+}
 const RIGHT_X: f32 = PAD + LEFT_W + 12.0;
 
 // Inline search layout
 const BAR_Y: f32 = 90.0;
 const BAR_H: f32 = 30.0;
-const RESULT_TOP: f32 = 128.0;
-const RESULT_ROW: f32 = 29.0;
+const RESULT_TOP: f32 = 126.0;
+const RESULT_STEP: f32 = 39.0;
+
+// shared by draw and click so hover and hit area always match
+fn result_rect(i: usize, width: f32) -> [f32; 4] {
+    let w = (width - PAD * 2.0 - 8.0) / 2.0;
+    [
+        PAD + (i % 2) as f32 * (w + 8.0),
+        RESULT_TOP + (i / 2) as f32 * RESULT_STEP,
+        w,
+        RESULT_STEP - 3.0,
+    ]
+}
 
 // Pre-encoded static UTF-16 labels (zero allocations per frame)
 const ICON_PIN: &[u16] = &[0xE707];
@@ -68,13 +89,15 @@ const ICON_SUN: &[u16] = &[0xE706];
 const ICON_MOON: &[u16] = &[0xE708];
 const ICON_CLOUD: &[u16] = &[0xE753];
 const ICON_SNOW: &[u16] = &[0xE9CA];
-const ICON_BOLT: &[u16] = &[0xE945];
 const CHEVRON: &[u16] = &[0x203A]; // ›
+static SEARCH_ID: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct Place {
     name: String,
-    region: String,
+    detail: String,
+    area: String,
+    kind: &'static str,
     lat: f64,
     lon: f64,
 }
@@ -109,21 +132,26 @@ struct State {
 struct CachedHour {
     time: Vec<u16>,
     temp: Vec<u16>,
+    label: Vec<u16>,
+    when: Vec<u16>,
     code: u32,
     day: bool,
+    level: f32, // 0 = coolest of the strip, 1 = warmest
 }
 
 struct CachedDay {
     name: Vec<u16>,
     label: Vec<u16>,
     range: Vec<u16>,
+    high: Vec<u16>,
+    low: Vec<u16>,
     code: u32,
-    bar_start: f32,
-    bar_frac: f32,
 }
 
 struct CachedResult {
-    line: Vec<u16>,
+    name: Vec<u16>,
+    detail: Vec<u16>,
+    kind: Vec<u16>,
 }
 
 struct CachedView {
@@ -218,13 +246,16 @@ fn saved_place() -> Option<Place> {
     let text = |name| key.get_value::<String, _>(name).ok();
     Some(Place {
         name: text("City")?,
-        region: String::new(),
         lat: text("Lat")?.parse().ok()?,
         lon: text("Lon")?.parse().ok()?,
+        ..Default::default()
     })
 }
 
-fn choose(place: Place) {
+fn choose(mut place: Place) {
+    if !place.area.is_empty() && place.area != place.name {
+        place.name = format!("{}, {}", place.name, place.area);
+    }
     if let Some(key) = registry() {
         let _ = key.set_value("City", &place.name);
         let _ = key.set_value("Lat", &place.lat.to_string());
@@ -298,8 +329,10 @@ fn delete_selection(q: &mut String) -> bool {
 }
 
 fn clear_results_if_any() {
+    SEARCH_ID.fetch_add(1, Ordering::AcqRel);
     let mut s = state();
-    if s.results.take().is_some() {
+    let changed = s.results.take().is_some() | std::mem::take(&mut s.searching);
+    if changed {
         drop(s);
         bump();
     }
@@ -327,6 +360,7 @@ fn open_search() {
 }
 
 fn close_search() {
+    SEARCH_ID.fetch_add(1, Ordering::AcqRel);
     EDITING.set(false);
     stop_blink();
     QUERY.with_borrow_mut(String::clear);
@@ -337,6 +371,7 @@ fn close_search() {
 
 pub fn finish() {
     if EDITING.replace(false) {
+        SEARCH_ID.fetch_add(1, Ordering::AcqRel);
         stop_blink();
         QUERY.with_borrow_mut(String::clear);
         CARET.set(0);
@@ -577,9 +612,9 @@ fn locate() -> Result<Place> {
     }
     Ok(Place {
         name: json.GetNamedString(h!("city"))?.to_string(),
-        region: String::new(),
         lat: json.GetNamedNumber(h!("latitude"))?,
         lon: json.GetNamedNumber(h!("longitude"))?,
+        ..Default::default()
     })
 }
 
@@ -789,6 +824,7 @@ fn refresh() {
 }
 
 fn find(query: String) {
+    let id = SEARCH_ID.fetch_add(1, Ordering::AcqRel) + 1;
     {
         let mut s = state();
         s.searching = true;
@@ -796,44 +832,90 @@ fn find(query: String) {
     }
     bump();
     background(move || {
-        let search = || -> Result<Vec<Place>> {
-            let url = format!(
-                "https://geocoding-api.open-meteo.com/v1/search?name={}&count=4&language=en&format=json",
-                Uri::EscapeComponent(&HSTRING::from(&query))?
-            );
-            let json = get(&url)?;
-            let Ok(list) = json.GetNamedArray(h!("results")) else {
-                return Ok(Vec::new());
-            };
-            (0..list.Size()?)
-                .map(|i| {
-                    let hit = list.GetObjectAt(i)?;
-                    let text = |name| {
-                        hit.GetNamedString(&HSTRING::from(name))
-                            .map(|s| s.to_string())
-                    };
-                    let region: Vec<String> = [text("admin1"), text("country")]
-                        .into_iter()
-                        .flatten()
-                        .collect();
-                    Ok(Place {
-                        name: text("name")?,
-                        region: region.join(", "),
-                        lat: hit.GetNamedNumber(h!("latitude"))?,
-                        lon: hit.GetNamedNumber(h!("longitude"))?,
-                    })
-                })
-                .collect()
-        };
-        let found = search().unwrap_or_default();
+        let found = search_places(&query).unwrap_or_else(|e| {
+            eprintln!("city search failed: {e:?}");
+            Vec::new()
+        });
         let mut s = state();
-        s.searching = false;
-        if s.results.is_none() {
-            s.results = Some(found);
+        // a newer search, typing or Cancel makes this one stale
+        if SEARCH_ID.load(Ordering::Acquire) != id {
+            return;
         }
+        s.searching = false;
+        s.results = Some(found);
         drop(s);
         bump();
     });
+}
+
+// "Paseh, Sumedang" searches "Paseh" and keeps hits that mention Sumedang
+fn search_places(query: &str) -> Result<Vec<Place>> {
+    let mut parts = query.split(',').map(str::trim);
+    let name = parts.next().unwrap_or_default();
+    let filters: Vec<String> = parts.map(str::to_lowercase).collect();
+
+    let json = get(&format!(
+        "https://geocoding-api.open-meteo.com/v1/search?name={}&count=20&language=en&format=json",
+        Uri::EscapeComponent(&HSTRING::from(name))?
+    ))?;
+    let Ok(list) = json.GetNamedArray(h!("results")) else {
+        return Ok(Vec::new());
+    };
+
+    let mut places = Vec::new();
+    for i in 0..list.Size()? {
+        let hit = list.GetObjectAt(i)?;
+        let text = |key: &str| {
+            hit.GetNamedString(&HSTRING::from(key))
+                .ok()
+                .map(|s| s.to_string())
+        };
+        let Some(name) = text("name") else { continue };
+
+        let mut areas: Vec<String> = ["admin4", "admin3", "admin2", "admin1", "country"]
+            .into_iter()
+            .filter_map(text)
+            .collect();
+        areas.dedup();
+        let detail = areas.join(", ");
+
+        let haystack = format!("{name}, {detail}").to_lowercase();
+        if !filters.iter().all(|f| haystack.contains(f.as_str())) {
+            continue;
+        }
+
+        places.push(Place {
+            area: text("admin2")
+                .or_else(|| text("admin1"))
+                .unwrap_or_default(),
+            kind: match text("feature_code").as_deref() {
+                Some("PPLC" | "PPLA") => "Capital",
+                Some("PPLA2" | "ADM2") => "Regency",
+                Some("PPLA3" | "ADM3") => "District",
+                Some("PPLA4" | "ADM4") => "Village",
+                _ => "Place",
+            },
+            lat: hit.GetNamedNumber(h!("latitude"))?,
+            lon: hit.GetNamedNumber(h!("longitude"))?,
+            name,
+            detail,
+        });
+        if places.len() == 6 {
+            break;
+        }
+    }
+
+    // still identical? show coordinates so they can be told apart
+    let keys: Vec<String> = places
+        .iter()
+        .map(|p| format!("{}|{}", p.name, p.detail))
+        .collect();
+    for (place, key) in places.iter_mut().zip(&keys) {
+        if keys.iter().filter(|k| *k == key).count() > 1 {
+            place.detail = format!("{:.3}, {:.3}  ·  {}", place.lat, place.lon, place.detail);
+        }
+    }
+    Ok(places)
 }
 
 fn condition_label(code: u32, day: bool) -> &'static str {
@@ -966,13 +1048,10 @@ fn ensure_cache() {
             .as_ref()
             .map(|list| {
                 list.iter()
-                    .map(|p| {
-                        let line = if p.region.is_empty() {
-                            p.name.clone()
-                        } else {
-                            format!("{}  ·  {}", p.name, p.region)
-                        };
-                        CachedResult { line: utf16(&line) }
+                    .map(|p| CachedResult {
+                        name: utf16(&p.name),
+                        detail: utf16(&p.detail),
+                        kind: utf16(p.kind),
                     })
                     .collect()
             })
@@ -1003,21 +1082,25 @@ fn ensure_cache() {
                 ),
                 (utf16("RANGE"), utf16(&range_str), AMBER),
             ];
+            let (cold, warm) = d
+                .hours
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+                    (lo.min(h.1), hi.max(h.1))
+                });
             let hours = d
                 .hours
                 .iter()
                 .map(|(t, temp, code, day)| CachedHour {
                     time: utf16(t),
                     temp: utf16(&degrees(*temp, f)),
+                    label: utf16(condition_label(*code, *day)),
+                    when: utf16(&format!("At {t}")),
                     code: *code,
                     day: *day,
+                    level: ((*temp - cold) / (warm - cold).max(1.0)) as f32,
                 })
                 .collect();
-            let (week_lo, week_hi) = d.days.iter().fold(
-                (f64::INFINITY, f64::NEG_INFINITY),
-                |(lo, hi), (_, dhi, dlo, _)| (lo.min(*dlo), hi.max(*dhi)),
-            );
-            let span = (week_hi - week_lo).max(1.0);
             let days = d
                 .days
                 .iter()
@@ -1032,9 +1115,9 @@ fn ensure_cache() {
                         name: utf16(day_name),
                         label: utf16(condition_label(*code, true)),
                         range: utf16(&format!("{} / {}", degrees(*low, f), degrees(*high, f))),
+                        high: utf16(&degrees(*high, f)),
+                        low: utf16(&format!("{day_name}  ·  Low {}", degrees(*low, f))),
                         code: *code,
-                        bar_start: ((*low - week_lo) / span) as f32,
-                        bar_frac: ((*high - *low) / span) as f32,
                     }
                 })
                 .collect();
@@ -1043,7 +1126,11 @@ fn ensure_cache() {
                 d.day,
                 utf16(&degrees(d.temp, f)),
                 utf16(condition_label(d.code, d.day)),
-                utf16(&format!("Feels {}", degrees(d.feels, f))),
+                utf16(&format!(
+                    "Feels {}  ·  {}",
+                    degrees(d.feels, f),
+                    advice(d.code, d.rain, d.feels)
+                )),
                 metrics,
                 hours,
                 days,
@@ -1126,6 +1213,23 @@ pub fn draw(
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
+    let clipped = |s: &[u16], format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| unsafe {
+        let [left, top, right, bottom] = rect;
+        brush.SetColor(&rgba(color, alpha));
+        target.DrawText(
+            s,
+            format,
+            &D2D_RECT_F {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    };
     let text = |s: &str, format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| {
         draw_u16(&utf16(s), format, color, rect);
     };
@@ -1168,7 +1272,7 @@ pub fn draw(
             let empty = QUERY_UTF16.with_borrow(Vec::is_empty);
             if empty {
                 text(
-                    "Type a city, Enter to search (empty = auto)",
+                    "City or village, add \", regency\" to narrow",
                     &fonts.date,
                     MUTED,
                     [PAD + 30.0, BAR_Y, PAD + input_w - 10.0, BAR_Y + BAR_H],
@@ -1291,23 +1395,28 @@ pub fn draw(
                     return;
                 }
                 for (i, place) in v.results.iter().enumerate() {
-                    let y = RESULT_TOP + RESULT_ROW * i as f32;
-                    let row = [PAD, y, right - PAD, RESULT_ROW - 4.0];
-                    let hot = fx::zone(row);
-                    let [rx, ry, rw, rh] = hot.rect;
-                    panel(rx, ry, rw, rh, 10.0, 0xFFFFFF, 0.05 + 0.05 * hot.amount);
+                    let hot = fx::zone(result_rect(i, width));
+                    let [x, y, w, h] = hot.rect;
+                    panel(x, y, w, h, 10.0, 0xFFFFFF, 0.05 + 0.05 * hot.amount);
                     hot.glow(target, brush, 10.0, alpha);
-                    draw_u16(
-                        ICON_PIN,
-                        &fonts.icon,
-                        ACCENT,
-                        [PAD + 10.0, y, PAD + 26.0, y + RESULT_ROW - 4.0],
+                    draw_u16(ICON_PIN, &fonts.icon, ACCENT, [x + 8.0, y, x + 24.0, y + h]);
+                    clipped(
+                        &place.name,
+                        &fonts.label,
+                        INK,
+                        [x + 30.0, y + 2.0, x + w - 66.0, y + 20.0],
                     );
                     draw_u16(
-                        &place.line,
+                        &place.kind,
+                        &fonts.mini_label,
+                        MINT,
+                        [x + w - 62.0, y + 4.0, x + w - 6.0, y + 18.0],
+                    );
+                    clipped(
+                        &place.detail,
                         &fonts.date,
-                        INK,
-                        [PAD + 28.0, y, right - 12.0, y + RESULT_ROW - 4.0],
+                        MUTED,
+                        [x + 30.0, y + 18.0, x + w - 8.0, y + h - 2.0],
                     );
                 }
             } else {
@@ -1353,207 +1462,495 @@ pub fn draw(
             return;
         }
 
-        // ---- Left Hero Card ----
-        panel(PAD, TOP, LEFT_W, CARD_H, 18.0, 0xFFFFFF, 0.045);
-        let inner_l = PAD + 12.0;
-        let inner_r = PAD + LEFT_W - 12.0;
+        dashboard(target, brush, fonts, v, width, alpha);
+    });
+}
 
-        let unit_rect = [inner_r - 36.0, TOP + 10.0, 36.0, 22.0];
-        let city_w = unit_rect[0] - inner_l - 6.0;
-        let city_rect = [inner_l, TOP + 10.0, city_w, 22.0];
-        button(city_rect, 0xFFFFFF, 0.06, 11.0);
-        draw_u16(
-            ICON_PIN,
-            &fonts.icon,
-            ACCENT,
-            [inner_l + 7.0, TOP + 10.0, inner_l + 20.0, TOP + 32.0],
+fn advice(code: u32, rain: f64, feels: f64) -> &'static str {
+    match code {
+        95.. => "Stay inside if you can",
+        49..=67 | 78..=84 => "Bring an umbrella",
+        _ if rain >= 60.0 => "Rain likely later",
+        _ if feels >= 32.0 => "Drink some water",
+        _ if feels <= 18.0 => "Grab a jacket",
+        _ => "Nice day ahead",
+    }
+}
+
+fn fill(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    [x, y, w, h]: [f32; 4],
+    radius: f32,
+    color: u32,
+    a: f32,
+) {
+    unsafe {
+        brush.SetColor(&rgba(color, a));
+        target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
+    }
+}
+
+// Gradient behind the big card, rebuilt only when the weather kind changes
+fn sky(target: &ID2D1RenderTarget, code: u32, day: bool, alpha: f32) {
+    thread_local! {
+        static CACHE: RefCell<Option<(u32, ID2D1LinearGradientBrush)>> = const { RefCell::new(None) };
+    }
+    let (top, bottom) = match code {
+        0..=2 if day => (0x3D6FC4, 0x6A4FA8),
+        0..=2 => (0x1F2552, 0x3B2A63),
+        3..=48 => (0x4A5578, 0x393552),
+        68..=77 | 85 | 86 => (0x52709A, 0x4A4470),
+        49..=84 => (0x2F4A72, 0x33305A),
+        _ => (0x34285E, 0x1F1B38),
+    };
+    let gradient = CACHE.with_borrow_mut(|cache| {
+        if let Some((key, b)) = cache.as_ref()
+            && *key == top
+        {
+            return Some(b.clone());
+        }
+        let stop = |position, color| D2D1_GRADIENT_STOP {
+            position,
+            color: rgba(color, 1.0),
+        };
+        let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: Vector2 { X: 0.0, Y: TOP },
+            endPoint: Vector2 {
+                X: 0.0,
+                Y: TOP + CARD_H,
+            },
+        };
+        let created = unsafe {
+            target
+                .CreateGradientStopCollection(
+                    &[stop(0.0, top), stop(1.0, bottom)],
+                    D2D1_GAMMA_2_2,
+                    D2D1_EXTEND_MODE_CLAMP,
+                )
+                .and_then(|stops| target.CreateLinearGradientBrush(&ends, None, &stops))
+                .ok()?
+        };
+        *cache = Some((top, created.clone()));
+        Some(created)
+    });
+    if let Some(gradient) = gradient {
+        unsafe {
+            gradient.SetOpacity(alpha);
+            target.FillRoundedRectangle(&rounded(PAD, TOP, LEFT_W, CARD_H, 20.0), &gradient);
+        }
+    }
+}
+
+fn scene(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    code: u32,
+    day: bool,
+    alpha: f32,
+) {
+    let (cx, cy) = (PAD + LEFT_W - 46.0, TOP + 62.0);
+    let dot = |x: f32, y: f32, r: f32, color: u32, a: f32| {
+        fill(
+            target,
+            brush,
+            [x - r, y - r, r * 2.0, r * 2.0],
+            r,
+            color,
+            a * alpha,
         );
-        draw_u16(
+    };
+    let orb = |x: f32, y: f32| {
+        let color = if day { AMBER } else { 0xEDE6FF };
+        dot(x, y, 28.0, color, 0.10);
+        dot(x, y, 21.0, color, 0.18);
+        dot(x, y, 15.0, color, 1.0);
+        if !day {
+            dot(x - 5.0, y - 3.0, 3.5, 0xCFC4F0, 1.0);
+            dot(x + 4.0, y + 5.0, 2.5, 0xCFC4F0, 1.0);
+            dot(x - 32.0, y - 14.0, 1.4, INK, 0.9);
+            dot(x - 22.0, y + 16.0, 1.0, INK, 0.6);
+            dot(x + 24.0, y - 20.0, 1.2, INK, 0.7);
+        }
+    };
+    let cloud = |x: f32, y: f32, color: u32| {
+        dot(x - 10.0, y + 4.0, 11.0, color, 1.0);
+        dot(x + 3.0, y - 3.0, 15.0, color, 1.0);
+        dot(x + 16.0, y + 6.0, 9.0, color, 1.0);
+        fill(
+            target,
+            brush,
+            [x - 21.0, y + 3.0, 46.0, 12.0],
+            6.0,
+            color,
+            alpha,
+        );
+    };
+    let white = 0xE9E6F5;
+
+    match code {
+        0 => orb(cx, cy),
+        1 | 2 => {
+            orb(cx + 8.0, cy - 9.0);
+            cloud(cx - 4.0, cy + 7.0, white);
+        }
+        3 => {
+            cloud(cx + 9.0, cy - 9.0, 0xA9A3C2);
+            cloud(cx - 4.0, cy + 6.0, white);
+        }
+        4..=48 => {
+            for (i, (dx, w)) in [(-22.0, 40.0), (-14.0, 40.0), (-24.0, 44.0), (-10.0, 30.0)]
+                .into_iter()
+                .enumerate()
+            {
+                let y = cy - 16.0 + i as f32 * 10.0;
+                fill(target, brush, [cx + dx, y, w, 4.0], 2.0, white, 0.7 * alpha);
+            }
+        }
+        68..=77 | 85 | 86 => {
+            cloud(cx, cy - 8.0, white);
+            for (dx, dy) in [(-12.0, 16.0), (0.0, 22.0), (12.0, 16.0)] {
+                dot(cx + dx, cy + dy, 2.5, INK, 1.0);
+            }
+        }
+        49..=84 => {
+            cloud(cx, cy - 8.0, white);
+            for (dx, dy) in [(-13.0, 12.0), (-1.0, 17.0), (11.0, 12.0)] {
+                fill(target, brush, [cx + dx, cy + dy, 3.0, 9.0], 1.5, SKY, alpha);
+            }
+        }
+        _ => {
+            cloud(cx, cy - 8.0, 0xA9A3C2);
+            unsafe {
+                brush.SetColor(&rgba(AMBER, alpha));
+                let bolt = [(4.0, 8.0), (-4.0, 19.0), (3.0, 19.0), (-3.0, 30.0)];
+                for pair in bolt.windows(2) {
+                    let point = |(x, y): (f32, f32)| Vector2 {
+                        X: cx + x,
+                        Y: cy + y,
+                    };
+                    target.DrawLine(point(pair[0]), point(pair[1]), brush, 3.0, None);
+                }
+            }
+        }
+    }
+}
+
+fn dashboard(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    fonts: &Fonts,
+    v: &CachedView,
+    width: f32,
+    alpha: f32,
+) {
+    let right = width - PAD;
+    let put = |s: &[u16],
+               format: &IDWriteTextFormat,
+               color: u32,
+               a: f32,
+               [left, top, r, b]: [f32; 4]| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.DrawText(
+            s,
+            format,
+            &D2D_RECT_F {
+                left,
+                top,
+                right: r,
+                bottom: b,
+            },
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    };
+
+    // zones first, so the sky card knows what is being peeked at
+    let col = (right - RIGHT_X - 8.0) / 6.0;
+    let hour_hot: [fx::Hot; 6] =
+        std::array::from_fn(|i| fx::zone([RIGHT_X + 4.0 + col * i as f32, TOP + 4.0, col, 88.0]));
+    let day_w = (right - RIGHT_X - 24.0) / 5.0;
+    let day_hot: [fx::Hot; 5] =
+        std::array::from_fn(|i| fx::zone([RIGHT_X + (day_w + 6.0) * i as f32, DAY_Y, day_w, 58.0]));
+    let hour = hour_hot
+        .iter()
+        .position(|h| h.amount > 0.0)
+        .and_then(|i| v.hours.get(i));
+    let day = day_hot
+        .iter()
+        .position(|h| h.amount > 0.0)
+        .and_then(|i| v.days.get(i));
+
+    let (code, light, temp, label, sub) = if let Some(h) = hour {
+        (h.code, h.day, &h.temp, &h.label, &h.when)
+    } else if let Some(d) = day {
+        (d.code, true, &d.high, &d.label, &d.low)
+    } else {
+        (v.code, v.day, &v.temp, &v.label, &v.feels)
+    };
+
+    // ---- sky card ----
+    let x = PAD + 12.0;
+    if v.has_data {
+        sky(target, code, light, alpha);
+        scene(target, brush, code, light, alpha);
+    } else {
+        fill(
+            target,
+            brush,
+            [PAD, TOP, LEFT_W, CARD_H],
+            20.0,
+            0xFFFFFF,
+            0.045 * alpha,
+        );
+    }
+
+    for (rect, radius) in [(city_rect(), 11.0), (unit_rect(), 11.0)] {
+        let hot = fx::zone(rect);
+        fill(
+            target,
+            brush,
+            hot.rect,
+            radius,
+            0xFFFFFF,
+            (0.14 + 0.08 * hot.amount) * alpha,
+        );
+        hot.glow(target, brush, radius, alpha);
+    }
+    let [cx, cy, cw, ch] = city_rect();
+    put(
+        ICON_PIN,
+        &fonts.icon,
+        INK,
+        1.0,
+        [cx + 7.0, cy, cx + 20.0, cy + ch],
+    );
+    unsafe {
+        let clip = D2D_RECT_F {
+            left: cx + 22.0,
+            top: cy,
+            right: cx + cw - 16.0,
+            bottom: cy + ch,
+        };
+        target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        put(
             &v.city,
             &fonts.date,
             INK,
-            [
-                inner_l + 22.0,
-                TOP + 10.0,
-                inner_l + city_w - 16.0,
-                TOP + 32.0,
-            ],
+            1.0,
+            [cx + 22.0, cy, cx + 400.0, cy + ch],
         );
-        draw_u16(
-            CHEVRON,
+        target.PopAxisAlignedClip();
+    }
+    put(
+        CHEVRON,
+        &fonts.date,
+        INK,
+        0.6,
+        [cx + cw - 13.0, cy - 1.0, cx + cw - 4.0, cy + ch - 1.0],
+    );
+    let [ux, uy, uw, uh] = unit_rect();
+    put(
+        &v.unit,
+        &fonts.mini_label,
+        INK,
+        1.0,
+        [ux, uy, ux + uw, uy + uh],
+    );
+
+    if !v.has_data {
+        let (msg, color) = if v.failed {
+            ("Couldn't load  ·  Click to retry", RED)
+        } else {
+            ("Loading forecast...", MUTED)
+        };
+        put(
+            &utf16(msg),
             &fonts.date,
-            MUTED,
-            [
-                inner_l + city_w - 13.0,
-                TOP + 9.0,
-                inner_l + city_w - 4.0,
-                TOP + 31.0,
-            ],
+            color,
+            1.0,
+            [x, TOP + 74.0, PAD + LEFT_W, TOP + 98.0],
         );
+        return;
+    }
 
-        button(unit_rect, ACCENT, 0.16, 11.0);
-        draw_u16(
-            &v.unit,
+    // hero number, scaled up from the normal hero font
+    let (tx, ty, k) = (x, TOP + 34.0, 1.6);
+    unsafe {
+        target.SetTransform(&Matrix3x2 {
+            M11: k,
+            M12: 0.0,
+            M21: 0.0,
+            M22: k,
+            M31: tx * (1.0 - k),
+            M32: ty * (1.0 - k),
+        });
+        put(temp, &fonts.hero, INK, 1.0, [tx, ty, tx + 90.0, ty + 34.0]);
+        target.SetTransform(&Matrix3x2::identity());
+    }
+    put(
+        label,
+        &fonts.time,
+        INK,
+        1.0,
+        [x, TOP + 88.0, x + 212.0, TOP + 106.0],
+    );
+    put(
+        sub,
+        &fonts.date,
+        INK,
+        0.75,
+        [x, TOP + 105.0, x + 212.0, TOP + 120.0],
+    );
+
+    let stat_w = (LEFT_W - 24.0) / 3.0;
+    for (i, (name, value, color)) in v.metrics.iter().take(3).enumerate() {
+        let sx = x + stat_w * i as f32;
+        fill(
+            target,
+            brush,
+            [sx + 2.0, TOP + 124.0, stat_w - 4.0, 30.0],
+            10.0,
+            0x000000,
+            0.20 * alpha,
+        );
+        put(
+            name,
             &fonts.mini_label,
-            ACCENT,
-            [
-                unit_rect[0],
-                unit_rect[1],
-                unit_rect[0] + unit_rect[2],
-                unit_rect[1] + unit_rect[3],
-            ],
+            *color,
+            1.0,
+            [sx, TOP + 126.0, sx + stat_w, TOP + 138.0],
         );
+        put(
+            value,
+            &fonts.mini_label,
+            INK,
+            1.0,
+            [sx, TOP + 139.0, sx + stat_w, TOP + 152.0],
+        );
+    }
 
-        if !v.has_data {
-            let msg = if v.failed {
-                "Couldn't load  ·  Click to retry"
-            } else {
-                "Loading forecast..."
+    // ---- hourly curve ----
+    fill(
+        target,
+        brush,
+        [RIGHT_X, TOP, right - RIGHT_X, 96.0],
+        18.0,
+        0xFFFFFF,
+        0.045 * alpha,
+    );
+    let n = v.hours.len().min(6);
+    let point = |i: usize| {
+        (
+            RIGHT_X + 4.0 + col * (i as f32 + 0.5),
+            TOP + 84.0 - v.hours[i].level * 22.0,
+        )
+    };
+    for hot in hour_hot.iter().take(n) {
+        hot.glow(target, brush, 12.0, alpha);
+    }
+    for i in 0..n.saturating_sub(1) {
+        // Catmull-Rom spline, so the line bends smoothly through every hour
+        let (p0, p1) = (point(i.saturating_sub(1)), point(i));
+        let (p2, p3) = (point(i + 1), point((i + 2).min(n - 1)));
+        let curve = |t: f32| {
+            let axis = |a: f32, b: f32, c: f32, d: f32| {
+                0.5 * (2.0 * b
+                    + (c - a) * t
+                    + (2.0 * a - 5.0 * b + 4.0 * c - d) * t * t
+                    + (3.0 * b - a - 3.0 * c + d) * t * t * t)
             };
-            text(
-                msg,
-                &fonts.date,
-                if v.failed { RED } else { MUTED },
-                [inner_l, TOP + 74.0, inner_r, TOP + 98.0],
-            );
-            return;
+            Vector2 {
+                X: axis(p0.0, p1.0, p2.0, p3.0),
+                Y: axis(p0.1, p1.1, p2.1, p3.1),
+            }
+        };
+        unsafe {
+            brush.SetColor(&rgba(ACCENT, alpha));
+            for step in 0..8 {
+                let (from, to) = (step as f32 / 8.0, (step + 1) as f32 / 8.0);
+                target.DrawLine(curve(from), curve(to), brush, 2.0, None);
+            }
         }
-
+    }
+    for (i, h) in v.hours.iter().take(n).enumerate() {
+        let (px, py) = point(i);
+        let r = 3.0 + 2.0 * hour_hot[i].amount;
+        fill(
+            target,
+            brush,
+            [px - r, py - r, r * 2.0, r * 2.0],
+            r,
+            INK,
+            alpha,
+        );
+        let span = [px - col / 2.0, px + col / 2.0];
+        put(
+            &h.time,
+            &fonts.mini_label,
+            MUTED,
+            1.0,
+            [span[0], TOP + 5.0, span[1], TOP + 19.0],
+        );
         weather_icon(
             target,
             brush,
             fonts,
-            v.code,
-            v.day,
-            inner_l + 20.0,
-            TOP + 60.0,
+            h.code,
+            h.day,
+            px,
+            TOP + 30.0,
             alpha,
-            true,
+            false,
         );
-        draw_u16(
-            &v.temp,
-            &fonts.hero,
+        put(
+            &h.temp,
+            &fonts.mini_label,
             INK,
-            [inner_l + 44.0, TOP + 38.0, inner_l + 132.0, TOP + 80.0],
+            1.0,
+            [span[0], py - 18.0, span[1], py - 4.0],
         );
-        draw_u16(
-            &v.label,
-            &fonts.time,
-            INK,
-            [inner_l + 128.0, TOP + 46.0, inner_r, TOP + 66.0],
+    }
+
+    // ---- next 5 days ----
+    for (i, d) in v.days.iter().take(5).enumerate() {
+        let dx = RIGHT_X + (day_w + 6.0) * i as f32;
+        fill(
+            target,
+            brush,
+            [dx, DAY_Y, day_w, 58.0],
+            14.0,
+            0xFFFFFF,
+            0.045 * alpha,
         );
-        draw_u16(
-            &v.feels,
-            &fonts.date,
+        day_hot[i].glow(target, brush, 14.0, alpha);
+        put(
+            &d.name,
+            &fonts.mini_label,
             MUTED,
-            [inner_l + 128.0, TOP + 63.0, inner_r, TOP + 79.0],
+            1.0,
+            [dx, DAY_Y + 4.0, dx + day_w, DAY_Y + 18.0],
         );
-
-        // 2x2 metric pills
-        let pill_w = (inner_r - inner_l - 8.0) / 2.0;
-        let pill_h = 28.0;
-        for (idx, (name, value, color)) in v.metrics.iter().enumerate() {
-            let col = idx % 2;
-            let row = idx / 2;
-            let px = inner_l + (pill_w + 8.0) * col as f32;
-            let py = TOP + 88.0 + (pill_h + 6.0) * row as f32;
-            panel(px, py, pill_w, pill_h, 10.0, *color, 0.10);
-            draw_u16(
-                name,
-                &fonts.mini_label,
-                *color,
-                [px + 6.0, py + 3.0, px + pill_w - 6.0, py + 14.0],
-            );
-            draw_u16(
-                value,
-                &fonts.date,
-                INK,
-                [px + 6.0, py + 13.0, px + pill_w - 6.0, py + 26.0],
-            );
-        }
-
-        // ---- Right Top: Hourly strip (6 cards) ----
-        let right_w = right - RIGHT_X;
-        let gap = 6.0;
-        let hour_w = (right_w - gap * 5.0) / 6.0;
-        let hour_h = 62.0;
-        for (i, h) in v.hours.iter().enumerate() {
-            let hx = RIGHT_X + (hour_w + gap) * i as f32;
-            panel(hx, TOP, hour_w, hour_h, 12.0, 0xFFFFFF, 0.045);
-            draw_u16(
-                &h.time,
-                &fonts.mini_label,
-                MUTED,
-                [hx, TOP + 5.0, hx + hour_w, TOP + 19.0],
-            );
-            weather_icon(
-                target,
-                brush,
-                fonts,
-                h.code,
-                h.day,
-                hx + hour_w / 2.0,
-                TOP + 30.0,
-                alpha,
-                false,
-            );
-            draw_u16(
-                &h.temp,
-                &fonts.date,
-                INK,
-                [hx + 2.0, TOP + 40.0, hx + hour_w - 2.0, TOP + 56.0],
-            );
-        }
-
-        // ---- Right Bottom: 5-day forecast card ----
-        let days_y = TOP + hour_h + 8.0;
-        let days_h = CARD_H - hour_h - 8.0;
-        panel(RIGHT_X, days_y, right_w, days_h, 16.0, 0xFFFFFF, 0.045);
-
-        let row_h = (days_h - 10.0) / v.days.len().max(1) as f32;
-        let bar_x = RIGHT_X + 150.0;
-        let bar_w = (right - bar_x - 78.0).max(56.0);
-
-        for (i, d) in v.days.iter().enumerate() {
-            let ry = days_y + 5.0 + row_h * i as f32;
-            draw_u16(
-                &d.name,
-                &fonts.date,
-                INK,
-                [RIGHT_X + 12.0, ry, RIGHT_X + 46.0, ry + row_h],
-            );
-            weather_icon(
-                target,
-                brush,
-                fonts,
-                d.code,
-                true,
-                RIGHT_X + 56.0,
-                ry + row_h / 2.0,
-                alpha,
-                false,
-            );
-            draw_u16(
-                &d.label,
-                &fonts.date,
-                MUTED,
-                [RIGHT_X + 72.0, ry, bar_x - 6.0, ry + row_h],
-            );
-
-            let track_y = ry + row_h / 2.0 - 2.0;
-            panel(bar_x, track_y, bar_w, 4.0, 2.0, 0xFFFFFF, 0.08);
-            let fill_x = bar_x + d.bar_start * bar_w;
-            let fill_w = (d.bar_frac * bar_w).max(6.0);
-            panel(fill_x, track_y, fill_w, 4.0, 2.0, ACCENT, 0.85);
-
-            draw_u16(
-                &d.range,
-                &fonts.mini_label,
-                INK,
-                [right - 72.0, ry, right - 10.0, ry + row_h],
-            );
-        }
-    });
+        weather_icon(
+            target,
+            brush,
+            fonts,
+            d.code,
+            true,
+            dx + day_w / 2.0,
+            DAY_Y + 28.0,
+            alpha,
+            false,
+        );
+        put(
+            &d.range,
+            &fonts.mini_label,
+            INK,
+            1.0,
+            [dx, DAY_Y + 41.0, dx + day_w, DAY_Y + 55.0],
+        );
+    }
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
@@ -1562,7 +1959,6 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
     if y < 86.0 {
         return;
     }
-    let right = width - PAD;
     let inside = |r: [f32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
 
     if EDITING.get() || state().results.is_some() {
@@ -1615,14 +2011,11 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         }
         let picked = {
             let s = state();
-            s.results.as_ref().and_then(|results| {
-                (y >= RESULT_TOP && x >= PAD && x <= right)
-                    .then(|| {
-                        results
-                            .get(((y - RESULT_TOP) / RESULT_ROW) as usize)
-                            .cloned()
-                    })
-                    .flatten()
+            s.results.as_ref().and_then(|list| {
+                list.iter()
+                    .enumerate()
+                    .find(|(i, _)| inside(result_rect(*i, width)))
+                    .map(|(_, place)| place.clone())
             })
         };
         if let Some(place) = picked {
@@ -1640,14 +2033,9 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         return;
     }
 
-    let inner_l = PAD + 12.0;
-    let inner_r = PAD + LEFT_W - 12.0;
-    let unit_rect = [inner_r - 36.0, TOP + 10.0, 36.0, 22.0];
-    let city_rect = [inner_l, TOP + 10.0, unit_rect[0] - inner_l - 6.0, 22.0];
-
-    if inside(city_rect) {
+    if inside(city_rect()) {
         open_search();
-    } else if has_data && inside(unit_rect) {
+    } else if has_data && inside(unit_rect()) {
         toggle_unit();
     } else if failed {
         state().fetched = None;

@@ -362,7 +362,7 @@ pub fn draw(
     );
 }
 
-fn build_cover_brush(
+pub(crate) fn build_cover_brush(
     target: &ID2D1RenderTarget,
     pixels: &[u8],
     side: f32,

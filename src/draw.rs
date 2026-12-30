@@ -15,7 +15,8 @@ use windows::{
 const NOTCH: (f32, f32) = (155.0, 45.0);
 const PANEL: (f32, f32) = (580.0, 260.0);
 const WIDE: f32 = 720.0; // the Calendar tab
-const MAX: (f32, f32) = (780.0, 300.0);
+const TALL: f32 = 350.0; // the Alerts tab
+const MAX: (f32, f32) = (780.0, 440.0);
 const RADIUS: f32 = 24.0;
 
 pub fn width(open: f32, wide: f32) -> f32 {
@@ -99,7 +100,8 @@ impl Canvas {
         };
         let panel = PANEL.0 + (WIDE - PANEL.0) * view.wide;
         let w = (notch + (panel - notch) * view.open).clamp(NOTCH.0, MAX.0);
-        let h = (NOTCH.1 + (PANEL.1 - NOTCH.1) * view.open).clamp(NOTCH.1, MAX.1);
+        let full = PANEL.1 + (TALL - PANEL.1) * view.tall;
+        let h = (NOTCH.1 + (full - NOTCH.1) * view.open).clamp(NOTCH.1, MAX.1);
         let size = SIZE {
             cx: (w * scale).round() as i32,
             cy: (h * scale).round() as i32,

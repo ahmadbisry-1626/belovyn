@@ -32,6 +32,7 @@ pub struct Item {
     pub title: String,
     pub body: String,
     pub icon: Option<Arc<Vec<u8>>>,
+    pub time: i64, // unix seconds, 0 = unknown
 }
 
 pub struct State {
@@ -76,6 +77,7 @@ pub fn announce(title: &str, body: &str) {
         title: title.into(),
         body: body.into(),
         icon: None,
+        time: 0,
     };
     state().alert = Some((item, Instant::now()));
 }
@@ -147,6 +149,10 @@ fn read(n: &UserNotification, icons: &mut Icons) -> Result<Item> {
         app: display.DisplayName()?.to_string(),
         title: texts.next().unwrap_or_default(),
         body: texts.collect::<Vec<_>>().join(" "),
+        // Windows counts 100ns ticks from 1601
+        time: n
+            .CreationTime()
+            .map_or(0, |t| t.UniversalTime / 10_000_000 - 11_644_473_600),
         icon,
     })
 }
@@ -239,7 +245,12 @@ pub fn start(hwnd: HWND) {
                     let _ = listener.RemoveNotification(id);
                 }
                 Ok(Command::Clear) => {
-                    let _ = listener.ClearNotifications();
+                    // remove each one, the bulk clear can leave them in Windows
+                    for &id in &seen {
+                        if let Err(e) = listener.RemoveNotification(id) {
+                            eprintln!("could not remove notification {id}: {e:?}");
+                        }
+                    }
                 }
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,

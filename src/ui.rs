@@ -33,6 +33,7 @@ pub struct View {
     pub look: f32,
     pub pill: f32,
     pub wide: f32,
+    pub tall: f32,
     pub tab: usize,
     pub hover: Option<usize>,
 }

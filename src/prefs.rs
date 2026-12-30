@@ -1,5 +1,8 @@
 use std::sync::{Mutex, MutexGuard};
-use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+};
 
 const KEY: &str = r"Software\Belovyn\Native";
 
@@ -102,5 +105,30 @@ pub fn update(f: impl FnOnce(&mut Prefs)) {
 
     for (name, value) in numbers {
         let _ = key.set_value(name, &value);
+    }
+}
+
+// Back to defaults on the next start
+pub fn reset() {
+    let Ok(key) = RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(KEY, KEY_SET_VALUE)
+    else {
+        return;
+    };
+    for name in [
+        "HidePopups",
+        "Privacy",
+        "Hour12",
+        "SundayFirst",
+        "AlertSecs",
+        "HoverMs",
+        "TopOffset",
+        "Screen",
+        "Eyes",
+        "Glow",
+        "Animations",
+        "Lyrics",
+        "FullscreenHide",
+    ] {
+        let _ = key.delete_value(name);
     }
 }
