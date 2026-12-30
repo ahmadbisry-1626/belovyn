@@ -43,7 +43,6 @@ thread_local! {
 const IN_MS: f32 = 260.0;
 const OUT_MS: f32 = 200.0;
 const STAGGER_MS: f32 = 35.0; // "Clear all" leaves one by one
-const TOTAL_MS: f32 = 750.0; // longest possible chain
 
 struct Card {
     item: Item,
@@ -106,10 +105,39 @@ pub fn settle() {
 
 // Compare with the last frame and start whatever changed
 fn sync(m: &mut Motion, items: &[Item], shown: &[(usize, usize)], animate: bool) {
-    if !animate {
-        *m = Motion::default();
-    }
     let now = Instant::now();
+    if !animate {
+        // Snap in place without wiping/re-cloning every card during panel open/close
+        m.cards.retain(|c| c.gone.is_none());
+        m.cards.retain(|c| shown.iter().any(|&(i, _)| items[i].id == c.item.id));
+        for (row, &(index, count)) in shown.iter().enumerate() {
+            let (to, item) = (row as f32, &items[index]);
+            if let Some(c) = m.cards.iter_mut().find(|c| c.item.id == item.id) {
+                c.count = count;
+                c.from = to;
+                c.to = to;
+                c.born = None;
+                c.gone = None;
+            } else {
+                m.cards.push(Card {
+                    item: item.clone(),
+                    count,
+                    from: to,
+                    to,
+                    moved: now,
+                    born: None,
+                    gone: None,
+                });
+            }
+        }
+        m.known.clear();
+        m.known.extend(items.iter().map(|i| i.id));
+        m.until = None;
+        m.emptied = None;
+        m.ready = false;
+        return;
+    }
+
     let changed = m.ready && !m.known.iter().copied().eq(items.iter().map(|i| i.id));
     let exists = |id: u32| items.iter().any(|i| i.id == id);
     let removed = changed && m.known.iter().any(|&id| !exists(id));
@@ -117,7 +145,6 @@ fn sync(m: &mut Motion, items: &[Item], shown: &[(usize, usize)], animate: bool)
     let wait = millis(if removed { 80.0 } else { 0.0 });
 
     if changed {
-        m.until = Some(now + millis(TOTAL_MS));
         m.emptied = items.is_empty().then(|| now + millis(300.0));
     }
 
@@ -177,9 +204,27 @@ fn sync(m: &mut Motion, items: &[Item], shown: &[(usize, usize)], animate: bool)
         }
     }
 
+    // Compute exact animation end instead of always burning 750ms of 15ms frames
+    let mut end: Option<Instant> = m.emptied.map(|at| at + millis(IN_MS));
+    for c in &m.cards {
+        if c.from != c.to {
+            let t = c.moved + millis(IN_MS);
+            end = Some(end.map_or(t, |e| e.max(t)));
+        }
+        if let Some((since, _)) = c.born {
+            let t = since + millis(IN_MS);
+            end = Some(end.map_or(t, |e| e.max(t)));
+        }
+        if let Some((since, _)) = c.gone {
+            let t = since + millis(OUT_MS);
+            end = Some(end.map_or(t, |e| e.max(t)));
+        }
+    }
+    m.until = end.filter(|&t| t > now);
+
     m.known.clear();
     m.known.extend(items.iter().map(|i| i.id));
-    m.ready = animate;
+    m.ready = true;
 }
 
 // ---- shared by draw and click ----
@@ -282,7 +327,7 @@ fn layout(
             made.SetTrimming(&trim, &dots).ok()?;
             made
         };
-        if cache.len() > 96 {
+        if cache.len() > 192 {
             cache.clear();
         }
         cache.insert(key, made.clone());
@@ -298,7 +343,7 @@ fn app_icon(target: &ID2D1RenderTarget, pixels: &[u8], shape: &D2D1_ROUNDED_RECT
             let Some(brush) = build_cover_brush(target, pixels, side) else {
                 return;
             };
-            if cache.len() > 32 {
+            if cache.len() > 64 {
                 cache.clear();
             }
             cache.insert(key, brush);
@@ -353,20 +398,25 @@ pub fn draw(
 
     let mut state = notifs::state();
     state.unread = false;
-    let (hide, privacy, muted) = prefs::read(|p| (p.hide_popups, p.privacy, p.muted.clone()));
+    let (hide, privacy, anims_on) = prefs::read(|p| (p.hide_popups, p.privacy, p.animations));
     let cards = rows(&state.items);
 
     // ---- header ----
-    text(
-        "Notifications",
-        &fonts.time,
-        left,
-        INK,
-        [PAD + 2.0, HEAD, 110.0, 22.0],
-    );
+    let title_layout = layout(fonts, "Notifications", &fonts.time, 110.0, 22.0, left);
+    if let Some(title) = &title_layout {
+        unsafe {
+            brush.SetColor(&rgba(INK, alpha));
+            target.DrawTextLayout(
+                Vector2 { X: PAD + 2.0, Y: HEAD },
+                title,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
+    }
     if !cards.is_empty() {
         let mut size = DWRITE_TEXT_METRICS::default();
-        if let Some(title) = layout(fonts, "Notifications", &fonts.time, 110.0, 22.0, left) {
+        if let Some(title) = &title_layout {
             unsafe {
                 let _ = title.GetMetrics(&mut size);
             }
@@ -412,7 +462,7 @@ pub fn draw(
     let first = state.scroll.min(cards.len().saturating_sub(ROWS));
     state.scroll = first;
     let shown = &cards[first..(first + ROWS).min(cards.len())];
-    let animate = alpha > 0.99 && prefs::read(|p| p.animations);
+    let animate = alpha > 0.99 && anims_on;
 
     MOTION.with_borrow_mut(|m| {
         sync(m, &state.items, shown, animate);
@@ -450,7 +500,8 @@ pub fn draw(
             let (x, y) = (x + dx, TOP + ROW * card.row());
             let rect = [x, y, w, h];
             let live = card.gone.is_none();
-            if live {
+            let settled = dx.abs() < 0.5 && (y - (TOP + ROW * card.to)).abs() < 0.5;
+            if live && settled {
                 fx::zone(rect); // redraws when the mouse enters or leaves
             }
             let hovered = live && contains(rect, fx::mouse_pos());
@@ -490,7 +541,7 @@ pub fn draw(
             );
 
             if hovered {
-                let quiet = muted.contains(&item.app_id);
+                let quiet = prefs::read(|p| p.muted.contains(&item.app_id));
                 let at = |[bx, _, bw, bh]: [f32; 4]| [bx + dx, y + 9.0, bw, bh];
                 for (rect, icon, color) in [
                     (

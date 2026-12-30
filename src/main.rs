@@ -255,9 +255,6 @@ impl App {
         if let Err(e) = self.canvas.render(hwnd, &view) {
             eprintln!("render failed: {e}");
         }
-        if notif_page::animating() {
-            animate(hwnd);
-        }
         if lyrics_view::animating()
             || calendar::animating()
             || (view.open > 0.0 && view.tab == 3 && shelf::animating())
@@ -389,6 +386,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 } else if app.tab == 2 && app.open.value >= 0.9 {
                     notif_page::click(lp, app.canvas.scale(), app.width());
                     app.render(hwnd);
+                    if notif_page::animating() {
+                        animate(hwnd);
+                    }
                     handled = true;
                 } else if app.tab == 0 && app.open.value >= 0.9 {
                     tools::click(lp, app.canvas.scale(), app.width());
@@ -457,9 +457,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         // song changed, or the next lyric line is due
-        media::WM_MEDIA | notifs::WM_NOTIF | notes::WM_NOTES | weather::WM_WEATHER => {
+        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER => {
             with_app(|app| app.render(hwnd))
         }
+        notifs::WM_NOTIF => with_app(|app| {
+            app.render(hwnd);
+            if app.tab == 2 && app.open.value > 0.0 && notif_page::animating() {
+                animate(hwnd);
+            }
+        }),
         WM_MOUSEWHEEL => with_app(|app| {
             if app.open.value >= 0.9 {
                 let down = ((wp.0 >> 16) as i16) < 0;

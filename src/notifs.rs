@@ -184,17 +184,17 @@ fn scan(
         return Ok(false);
     }
 
-    let mut state = state();
-    state.items.retain(|i| seen.contains(&i.id));
-    fresh.sort_by_key(|i| i.id);
-
-    // apps seen for the first time get their popup hidden too
+    // apps seen for the first time get their popup hidden too (outside the UI lock)
     let (hide, muted) = prefs::read(|p| (p.hide_popups, p.muted.clone()));
     if hide {
         for item in &fresh {
             let _ = banners::silence(&item.app_id);
         }
     }
+
+    let mut state = state();
+    state.items.retain(|i| seen.contains(&i.id));
+    fresh.sort_by_key(|i| i.id);
 
     let loud = fresh.iter().rev().find(|i| !muted.contains(&i.app_id));
     if let Some(newest) = loud.filter(|_| !silent) {
