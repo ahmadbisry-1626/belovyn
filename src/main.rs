@@ -148,6 +148,7 @@ impl App {
         weather::finish();
         self.tab = tab;
         self.pill.go(tab as f32);
+        notif_page::settle();
         let wide = if tab == 3 || tab == 4 || tab == 5 {
             1.0
         } else {
@@ -227,6 +228,7 @@ impl App {
             || lyrics_view::animating()
             || calendar::animating()
             || (self.open.value > 0.0 && self.tab == 3 && shelf::animating())
+            || notif_page::animating()
             || fx::animating();
 
         if !moving && self.blink.is_none() {
@@ -252,6 +254,9 @@ impl App {
         };
         if let Err(e) = self.canvas.render(hwnd, &view) {
             eprintln!("render failed: {e}");
+        }
+        if notif_page::animating() {
+            animate(hwnd);
         }
         if lyrics_view::animating()
             || calendar::animating()
@@ -367,6 +372,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
                 if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
                     settings::open();
+                    handled = true;
+                } else if app.open.value >= 0.9
+                    && app.tab != 2
+                    && notif_page::peek_hit(x, y, app.width())
+                {
+                    app.set_tab(hwnd, 2);
                     handled = true;
                 } else if let Some(tab) = app.tab_at(lp) {
                     app.set_tab(hwnd, tab);
@@ -488,7 +499,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         }),
         WM_TIMER if wp.0 == TICK => with_app(|app| {
             // Media redraws every second for the progress bar and volume keys
-            if app.tab == 1 || (app.tab == 0 && tools::tick()) {
+            if app.tab == 1
+                || (app.tab == 0 && tools::tick())
+                || (app.tab != 2 && notif_page::peeking())
+            {
                 app.render(hwnd);
             }
         }),
@@ -547,7 +561,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 
 fn shutdown() {
     banners::restore_all();
-    prefs::reset();
 }
 
 // Ctrl+C or a closed terminal never reaches WM_DESTROY

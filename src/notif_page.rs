@@ -6,9 +6,9 @@ use crate::{
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use windows::Win32::{
     Foundation::LPARAM,
@@ -36,6 +36,150 @@ thread_local! {
     static LAYOUTS: RefCell<HashMap<LayoutKey, IDWriteTextLayout>> = RefCell::new(HashMap::new());
         static OPEN: RefCell<Option<(String, String)>> = const { RefCell::new(None) };
     static ICONS: RefCell<HashMap<usize, ID2D1BitmapBrush>> = RefCell::new(HashMap::new());
+}
+
+// ---- animation ----
+
+const IN_MS: f32 = 260.0;
+const OUT_MS: f32 = 200.0;
+const STAGGER_MS: f32 = 35.0; // "Clear all" leaves one by one
+const TOTAL_MS: f32 = 750.0; // longest possible chain
+
+struct Card {
+    item: Item,
+    count: usize,
+    from: f32, // row it is sliding from
+    to: f32,   // row it belongs to
+    moved: Instant,
+    born: Option<(Instant, bool)>, // true: new message, slides in
+    gone: Option<(Instant, bool)>, // true: deleted, slides out
+}
+
+impl Card {
+    fn row(&self) -> f32 {
+        self.from + (self.to - self.from) * ease(self.moved, IN_MS)
+    }
+
+    // (opacity, x offset)
+    fn look(&self) -> (f32, f32) {
+        if let Some((since, slide)) = self.gone {
+            let t = ease(since, OUT_MS);
+            (1.0 - t, if slide { 90.0 * t } else { 0.0 })
+        } else if let Some((since, slide)) = self.born {
+            let t = ease(since, IN_MS);
+            (t, if slide { 60.0 * (1.0 - t) } else { 0.0 })
+        } else {
+            (1.0, 0.0)
+        }
+    }
+}
+
+#[derive(Default)]
+struct Motion {
+    cards: Vec<Card>,
+    known: Vec<u32>, // ids from the last frame
+    emptied: Option<Instant>,
+    until: Option<Instant>,
+    ready: bool,
+}
+
+thread_local!(static MOTION: RefCell<Motion> = RefCell::default());
+
+fn millis(ms: f32) -> Duration {
+    Duration::from_secs_f32(ms / 1000.0)
+}
+
+// 0 to 1, ease out
+fn ease(since: Instant, ms: f32) -> f32 {
+    let t = (since.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+pub fn animating() -> bool {
+    MOTION.with_borrow(|m| m.until.is_some_and(|end| Instant::now() < end))
+}
+
+// So old changes don't replay when you come back to this tab
+pub fn settle() {
+    MOTION.with_borrow_mut(|m| *m = Motion::default());
+}
+
+// Compare with the last frame and start whatever changed
+fn sync(m: &mut Motion, items: &[Item], shown: &[(usize, usize)], animate: bool) {
+    if !animate {
+        *m = Motion::default();
+    }
+    let now = Instant::now();
+    let changed = m.ready && !m.known.iter().copied().eq(items.iter().map(|i| i.id));
+    let exists = |id: u32| items.iter().any(|i| i.id == id);
+    let removed = changed && m.known.iter().any(|&id| !exists(id));
+    // let the deleted card get out of the way first
+    let wait = millis(if removed { 80.0 } else { 0.0 });
+
+    if changed {
+        m.until = Some(now + millis(TOTAL_MS));
+        m.emptied = items.is_empty().then(|| now + millis(300.0));
+    }
+
+    m.cards.retain_mut(|c| {
+        if let Some((since, _)) = c.gone {
+            return now.saturating_duration_since(since) < millis(OUT_MS);
+        }
+        if shown.iter().any(|&(i, _)| items[i].id == c.item.id) {
+            return true;
+        }
+        if !changed {
+            return false;
+        }
+        c.from = c.row();
+        c.moved = now;
+        if exists(c.item.id) {
+            // pushed off the bottom by a new message
+            c.to = c.from + 1.0;
+            c.gone = Some((now, false));
+        } else {
+            let delay = if items.is_empty() {
+                c.to * STAGGER_MS
+            } else {
+                0.0
+            };
+            c.to = c.from;
+            c.gone = Some((now + millis(delay), true));
+        }
+        true
+    });
+
+    for (row, &(index, count)) in shown.iter().enumerate() {
+        let (to, item) = (row as f32, &items[index]);
+        let found = m
+            .cards
+            .iter_mut()
+            .find(|c| c.gone.is_none() && c.item.id == item.id);
+        if let Some(c) = found {
+            c.count = count;
+            if c.to != to {
+                // scrolling snaps, adding and deleting slide
+                c.from = if changed { c.row() } else { to };
+                c.to = to;
+                c.moved = now + wait;
+            }
+        } else {
+            let new = !m.known.contains(&item.id);
+            m.cards.push(Card {
+                item: item.clone(), // only once per card, not every frame
+                count,
+                from: if changed && !new { to + 1.0 } else { to },
+                to,
+                moved: now + wait,
+                born: changed.then_some((now + wait, new)),
+                gone: None,
+            });
+        }
+    }
+
+    m.known.clear();
+    m.known.extend(items.iter().map(|i| i.id));
+    m.ready = animate;
 }
 
 // ---- shared by draw and click ----
@@ -264,119 +408,140 @@ pub fn draw(
         );
     }
 
-    if cards.is_empty() {
-        let mid = width / 2.0;
-        let circle = [mid - 32.0, 180.0, 64.0, 64.0];
-        fill([mid - 44.0, 168.0, 88.0, 88.0], 44.0, ACCENT, 0.06);
-        fill(circle, 32.0, ACCENT, 0.14);
-        text("\u{EA8F}", &fonts.icon_centered, center, ACCENT, circle);
-        text(
-            "All caught up",
-            &fonts.time,
-            center,
-            INK,
-            [PAD, 268.0, width - PAD * 2.0, 22.0],
-        );
-        text(
-            "New notifications will land here",
-            &fonts.date,
-            center,
-            MUTED,
-            [PAD, 290.0, width - PAD * 2.0, 18.0],
-        );
-        return;
-    }
-    button(clear_rect(width), RED, 0.10);
-    text(
-        "Clear all",
-        &fonts.tile_title,
-        center,
-        RED,
-        clear_rect(width),
-    );
-
     // ---- cards ----
     let first = state.scroll.min(cards.len().saturating_sub(ROWS));
     state.scroll = first;
-    for (row, &(index, count)) in cards.iter().skip(first).take(ROWS).enumerate() {
-        let item = &state.items[index];
-        let rect = row_rect(row, width);
-        let [x, y, w, _] = rect;
-        fx::zone(rect); // redraws when the mouse enters or leaves
-        let hovered = contains(rect, fx::mouse_pos());
-        fill(rect, 14.0, 0xFFFFFF, if hovered { 0.09 } else { 0.045 });
+    let shown = &cards[first..(first + ROWS).min(cards.len())];
+    let animate = alpha > 0.99 && prefs::read(|p| p.animations);
 
-        let icon = [x + 8.0, y + 6.0, 30.0, 30.0];
-        let shape = rounded(icon[0], icon[1], icon[2], icon[3], 9.0);
-        if let Some(pixels) = &item.icon {
-            app_icon(target, pixels, &shape, alpha);
-        } else {
-            let pick = item.app.bytes().map(usize::from).sum::<usize>() % AVATARS.len();
-            fill(icon, 9.0, AVATARS[pick], 0.22);
-            let initial: String = item
-                .app
-                .chars()
-                .take(1)
-                .flat_map(char::to_uppercase)
-                .collect();
-            text(&initial, &fonts.time, center, AVATARS[pick], icon);
-        }
+    MOTION.with_borrow_mut(|m| {
+        sync(m, &state.items, shown, animate);
 
-        let tx = x + 48.0;
-        text(
-            &item.title,
-            &fonts.tile_title,
-            left,
-            INK,
-            [tx, y + 4.0, w - 176.0, 17.0],
-        );
-        text(
-            &item.body,
-            &fonts.date,
-            left,
-            MUTED,
-            [tx, y + 21.0, w - 164.0, 17.0],
-        );
-
-        if hovered {
-            let quiet = muted.contains(&item.app_id);
-            for (rect, icon, color) in [
-                (
-                    bell_rect(row, width),
-                    if quiet { "\u{E7ED}" } else { "\u{EA8F}" },
-                    if quiet { 0xFFB38A } else { INK },
-                ),
-                (close_rect(row, width), "\u{E711}", RED),
-            ] {
-                button(rect, 0xFFFFFF, 0.08);
-                text(icon, &fonts.icon_centered, center, color, rect);
-            }
-        } else {
-            let meta = if item.time > 0 {
-                format!("{}  ·  {}", item.app, age(item.time))
-            } else {
-                item.app.clone()
-            };
+        if m.cards.is_empty() {
+            let mid = width / 2.0;
+            let circle = [mid - 32.0, 180.0, 64.0, 64.0];
+            unsafe { brush.SetOpacity(m.emptied.map_or(1.0, |at| ease(at, IN_MS))) };
+            fill([mid - 44.0, 168.0, 88.0, 88.0], 44.0, ACCENT, 0.06);
+            fill(circle, 32.0, ACCENT, 0.14);
+            text("\u{EA8F}", &fonts.icon_centered, center, ACCENT, circle);
             text(
-                &meta,
-                &fonts.tile_sub,
-                right,
+                "All caught up",
+                &fonts.time,
+                center,
+                INK,
+                [PAD, 268.0, width - PAD * 2.0, 22.0],
+            );
+            text(
+                "New notifications will land here",
+                &fonts.date,
+                center,
                 MUTED,
-                [x + w - 120.0, y + 4.0, 110.0, 17.0],
+                [PAD, 290.0, width - PAD * 2.0, 18.0],
             );
         }
 
-        if count != 1 {
-            let shift = if hovered { 108.0 } else { 44.0 };
-            let badge = [x + w - shift, y + 23.0, 34.0, 14.0];
-            let label = if count == 0 {
-                "Less".to_string()
+        // leaving cards first, so they stay underneath
+        let leaving = m.cards.iter().filter(|c| c.gone.is_some());
+        for card in leaving.chain(m.cards.iter().filter(|c| c.gone.is_none())) {
+            let item = &card.item;
+            let count = card.count;
+            let (fade, dx) = card.look();
+            let [x, _, w, h] = row_rect(0, width);
+            let (x, y) = (x + dx, TOP + ROW * card.row());
+            let rect = [x, y, w, h];
+            let live = card.gone.is_none();
+            if live {
+                fx::zone(rect); // redraws when the mouse enters or leaves
+            }
+            let hovered = live && contains(rect, fx::mouse_pos());
+            unsafe { brush.SetOpacity(fade) };
+            fill(rect, 14.0, 0xFFFFFF, if hovered { 0.09 } else { 0.045 });
+
+            let icon = [x + 8.0, y + 6.0, 30.0, 30.0];
+            let shape = rounded(icon[0], icon[1], icon[2], icon[3], 9.0);
+            if let Some(pixels) = &item.icon {
+                app_icon(target, pixels, &shape, alpha * fade);
             } else {
-                format!("+{}", count - 1)
-            };
-            fill(badge, 7.0, ACCENT, 0.22);
-            text(&label, &fonts.tile_sub, center, ACCENT, badge);
+                let pick = item.app.bytes().map(usize::from).sum::<usize>() % AVATARS.len();
+                fill(icon, 9.0, AVATARS[pick], 0.22);
+                let initial: String = item
+                    .app
+                    .chars()
+                    .take(1)
+                    .flat_map(char::to_uppercase)
+                    .collect();
+                text(&initial, &fonts.time, center, AVATARS[pick], icon);
+            }
+
+            let tx = x + 48.0;
+            text(
+                &item.title,
+                &fonts.tile_title,
+                left,
+                INK,
+                [tx, y + 4.0, w - 176.0, 17.0],
+            );
+            text(
+                &item.body,
+                &fonts.date,
+                left,
+                MUTED,
+                [tx, y + 21.0, w - 164.0, 17.0],
+            );
+
+            if hovered {
+                let quiet = muted.contains(&item.app_id);
+                let at = |[bx, _, bw, bh]: [f32; 4]| [bx + dx, y + 9.0, bw, bh];
+                for (rect, icon, color) in [
+                    (
+                        at(bell_rect(0, width)),
+                        if quiet { "\u{E7ED}" } else { "\u{EA8F}" },
+                        if quiet { 0xFFB38A } else { INK },
+                    ),
+                    (at(close_rect(0, width)), "\u{E711}", RED),
+                ] {
+                    button(rect, 0xFFFFFF, 0.08);
+                    text(icon, &fonts.icon_centered, center, color, rect);
+                }
+            } else {
+                let meta = if item.time > 0 {
+                    format!("{}  ·  {}", item.app, age(item.time))
+                } else {
+                    item.app.clone()
+                };
+                text(
+                    &meta,
+                    &fonts.tile_sub,
+                    right,
+                    MUTED,
+                    [x + w - 120.0, y + 4.0, 110.0, 17.0],
+                );
+            }
+
+            if count != 1 {
+                let shift = if hovered { 108.0 } else { 44.0 };
+                let badge = [x + w - shift, y + 23.0, 34.0, 14.0];
+                let label = if count == 0 {
+                    "Less".to_string()
+                } else {
+                    format!("+{}", count - 1)
+                };
+                fill(badge, 7.0, ACCENT, 0.22);
+                text(&label, &fonts.tile_sub, center, ACCENT, badge);
+            }
         }
+        unsafe { brush.SetOpacity(1.0) };
+    });
+
+    if !cards.is_empty() {
+        button(clear_rect(width), RED, 0.10);
+        text(
+            "Clear all",
+            &fonts.tile_title,
+            center,
+            RED,
+            clear_rect(width),
+        );
     }
 
     // slim scrollbar
@@ -442,6 +607,70 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         OPEN.with_borrow_mut(|open| {
             *open = (count > 1).then_some((app_id, title));
         });
+    }
+}
+
+thread_local!(static PEEKING: Cell<bool> = const { Cell::new(false) });
+
+// Between the eyes and the gear
+fn peek_rect(width: f32) -> [f32; 4] {
+    let x = width / 2.0 + 44.0;
+    [x, 8.0, width - PAD - 34.0 - x, 28.0]
+}
+
+pub fn peeking() -> bool {
+    PEEKING.get()
+}
+
+pub fn peek_hit(x: f32, y: f32, width: f32) -> bool {
+    PEEKING.get() && contains(peek_rect(width), (x, y))
+}
+
+pub fn peek(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    fonts: &Fonts,
+    width: f32,
+    alpha: f32,
+) {
+    let alert = notifs::state()
+        .alert()
+        .map(|(item, _)| (item.id, item.app.clone(), item.title.clone()));
+    PEEKING.set(alert.is_some());
+    let Some((id, app, title)) = alert else {
+        return;
+    };
+
+    let line = if id != 0 && prefs::read(|p| p.privacy) {
+        format!("{app}: New notification")
+    } else {
+        format!("{app}: {title}")
+    };
+    let rect = peek_rect(width);
+    let hot = fx::zone(rect);
+    let [x, y, w, h] = hot.rect;
+    unsafe {
+        brush.SetColor(&rgba(MINT, 0.16 * alpha));
+        target.FillRoundedRectangle(&rounded(x, y, w, h, 14.0), brush);
+        hot.glow(target, brush, 14.0, alpha);
+        brush.SetColor(&rgba(MINT, alpha));
+        target.FillRoundedRectangle(&rounded(x + 10.0, y + 11.0, 6.0, 6.0, 3.0), brush);
+        if let Some(text) = layout(
+            fonts,
+            &line,
+            &fonts.tile_title,
+            w - 32.0,
+            h,
+            DWRITE_TEXT_ALIGNMENT_LEADING,
+        ) {
+            brush.SetColor(&rgba(INK, alpha));
+            target.DrawTextLayout(
+                Vector2 { X: x + 22.0, Y: y },
+                &text,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            );
+        }
     }
 }
 

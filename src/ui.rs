@@ -309,6 +309,10 @@ pub fn panel(
         }
     }
 
+    if view.tab != 2 {
+        crate::notif_page::peek(target, brush, fonts, width, alpha);
+    }
+
     if view.tab == 0 {
         crate::tools::draw(target, brush, fonts, width, alpha);
     } else if view.tab == 1 {
