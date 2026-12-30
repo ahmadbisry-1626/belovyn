@@ -200,7 +200,7 @@ impl App {
         let scale = self.canvas.scale();
         let x = f32::from(lp.0 as i16) / scale;
         let y = f32::from((lp.0 >> 16) as i16) / scale;
-        ui::tab_at(x, y, self.width())
+        ui::tab_at(x, y, self.width(), self.pill.value)
     }
 
     fn set_hover(&mut self, hwnd: HWND, hover: Option<usize>) {

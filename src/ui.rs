@@ -172,29 +172,34 @@ pub fn rounded(left: f32, top: f32, width: f32, height: f32, radius: f32) -> D2D
     }
 }
 
-// The tab bar stays the same size in the middle, so tabs never run from the cursor
-const BAR: f32 = 580.0;
+const SLOT: f32 = 38.0; // an icon-only tab
+const EXTRA: f32 = 56.0; // room the active tab gets for its label
+const DOCK: f32 = SLOT * TABS.len() as f32 + EXTRA;
 
-// left edge and width of the whole bar, and the width of one tab
-fn tab_bar(panel_width: f32) -> (f32, f32, f32) {
-    let bar = panel_width.min(BAR);
-    let left = (panel_width - bar) / 2.0 + PAD;
-    let width = bar - PAD * 2.0;
-    (left, width, (width - 6.0) / TABS.len() as f32)
+// 1 = fully active, 0 = icon only. Always adds up to 1, so the dock never resizes
+fn weight(i: usize, pill: f32) -> f32 {
+    (1.0 - (pill - i as f32).abs()).max(0.0)
+}
+
+// left edge and width of one tab
+fn tab_span(i: usize, panel_width: f32, pill: f32) -> (f32, f32) {
+    let before: f32 = (0..i).map(|j| weight(j, pill)).sum();
+    let left = (panel_width - DOCK) / 2.0 + SLOT * i as f32 + EXTRA * before;
+    (left, SLOT + EXTRA * weight(i, pill))
 }
 
 pub fn gear_at(x: f32, y: f32, panel_width: f32) -> bool {
     x >= panel_width - PAD - 28.0 && y < 42.0
 }
 
-pub fn tab_at(x: f32, y: f32, panel_width: f32) -> Option<usize> {
-    let (left, _, tab_w) = tab_bar(panel_width);
-    let offset = x - left - 3.0;
-    if offset < 0.0 || !(PILL_TOP..PILL_TOP + PILL_H).contains(&y) {
+pub fn tab_at(x: f32, y: f32, panel_width: f32, pill: f32) -> Option<usize> {
+    if !(PILL_TOP..PILL_TOP + PILL_H).contains(&y) {
         return None;
     }
-    let index = (offset / tab_w) as usize;
-    (index < TABS.len()).then_some(index)
+    (0..TABS.len()).find(|&i| {
+        let (left, w) = tab_span(i, panel_width, pill);
+        (left..left + w).contains(&x)
+    })
 }
 
 pub fn ms_to_next_minute() -> u32 {
@@ -269,44 +274,64 @@ pub fn panel(
         [gx, 9.0, gx + 26.0, 35.0],
     );
 
-    // Recessed tab capsule
-    let (left, bar, tab_w) = tab_bar(width);
-    fill(rounded(left, PILL_TOP, bar, PILL_H, 16.0), 0x16131C, 0.95);
-
-    // Puffy pastel lavender active glider pill
-    let glider = left + 3.0 + tab_w * view.pill;
+    // compact dock
+    let start = (width - DOCK) / 2.0;
     fill(
-        rounded(glider, PILL_TOP + 3.0, tab_w, 26.0, 13.0),
+        rounded(start - 3.0, PILL_TOP, DOCK + 6.0, PILL_H, 16.0),
+        0x16131C,
+        0.95,
+    );
+
+    let glider = start + SLOT * view.pill;
+    fill(
+        rounded(glider, PILL_TOP + 3.0, SLOT + EXTRA, 26.0, 13.0),
         0xD8BBFF,
         0.96,
     );
 
     for (i, (label, icon)) in TABS.iter().enumerate() {
-        let color = if i == view.tab {
+        let open = weight(i, view.pill);
+        let (left, tab_w) = tab_span(i, width, view.pill);
+        let color = if open > 0.5 {
             0x1E1B24
         } else if view.hover == Some(i) {
             0xF3EEFF
         } else {
             0xA69EB8
         };
-        let content = ICON_W + GAP + fonts.widths[i];
-        let x = left + 3.0 + tab_w * i as f32 + (tab_w - content) / 2.0;
+        let content = ICON_W + (GAP + fonts.widths[i]) * open;
+        let x = left + (tab_w - content) / 2.0;
         let (top, bottom) = (PILL_TOP + 3.0, PILL_TOP + 29.0);
-        let tab = [left + 3.0 + tab_w * i as f32, top, tab_w, 26.0];
-        crate::fx::zone(tab).glow(target, brush, 13.0, alpha);
-        text(icon, &fonts.icon, color, [x, top, x + ICON_W + 2.0, bottom]);
+        crate::fx::zone([left, top, tab_w, 26.0]).glow(target, brush, 13.0, alpha);
         text(
-            label,
-            &fonts.tab,
+            icon,
+            &fonts.icon_centered,
             color,
-            [x + ICON_W + GAP, top, x + content + 4.0, bottom],
+            [x - 3.0, top, x + ICON_W + 3.0, bottom],
         );
+
+        // the label fades in as the pill arrives
+        if open > 0.01 {
+            let from = x + ICON_W + GAP;
+            unsafe {
+                brush.SetColor(&rgba(color, open * alpha));
+                target.DrawText(
+                    &utf16(label),
+                    &fonts.tab,
+                    &D2D_RECT_F {
+                        left: from,
+                        top,
+                        right: from + fonts.widths[i] + 4.0,
+                        bottom,
+                    },
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_NONE,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        }
         if i == 2 && view.tab != 2 && crate::notifs::state().unread {
-            fill(
-                rounded(x + content + 4.0, top + 6.0, 5.0, 5.0, 2.5),
-                0x9DF3C4,
-                1.0,
-            );
+            fill(rounded(x + ICON_W, top + 4.0, 6.0, 6.0, 3.0), 0x9DF3C4, 1.0);
         }
     }
 
