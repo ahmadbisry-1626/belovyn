@@ -147,23 +147,26 @@ impl App {
         calendar::finish();
         weather::finish();
         timers::finish();
+        notes::finish();
         self.tab = tab;
         self.pill.go(tab as f32);
         notif_page::settle();
-        let wide = if tab == 3 || tab == 4 || tab == 5 {
-            1.0
-        } else {
-            0.0
-        };
-        if self.wide.to != wide {
-            self.wide.go(wide);
-        }
-        let tall = if tab == 2 { 1.0 } else { 0.0 };
-        if self.tall.to != tall {
-            self.tall.go(tall);
-        }
+        self.fit(hwnd);
         animate(hwnd);
         self.frame(hwnd);
+    }
+    fn fit(&mut self, hwnd: HWND) {
+        let notes = self.tab == 0 && tools::notes_open();
+        let wide = if matches!(self.tab, 3..=5) { 1.0 } else { 0.0 };
+        let tall = if notes || self.tab == 2 { 1.0 } else { 0.0 };
+        if self.wide.to != wide {
+            self.wide.go(wide);
+            animate(hwnd);
+        }
+        if self.tall.to != tall {
+            self.tall.go(tall);
+            animate(hwnd);
+        }
     }
     fn set_open(&mut self, hwnd: HWND, to: f32) {
         if self.open.to == to {
@@ -174,6 +177,7 @@ impl App {
             weather::finish();
             timers::leave();
             notifs::acknowledge();
+            notes::finish();
         }
         self.open.go(to);
         animate(hwnd);
@@ -232,6 +236,7 @@ impl App {
             || calendar::animating()
             || (self.open.value > 0.0 && self.tab == 3 && shelf::animating())
             || notif_page::animating()
+            || notes::animating()
             || fx::animating();
 
         if !moving && self.blink.is_none() {
@@ -301,6 +306,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if app.tab == 5 && app.typing(hwnd) && weather::keydown(wp.0 as u32) {
                 app.render(hwnd);
             }
+            if app.tab == 0 && app.typing(hwnd) && tools::keydown(wp.0 as u32) {
+                app.render(hwnd);
+                if notes::animating() {
+                    animate(hwnd);
+                }
+            }
         }),
         WM_SETCURSOR => {
             fx::set_cursor();
@@ -320,6 +331,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             {
                 app.render(hwnd);
             }
+            if wp.0 & 1 != 0 && app.tab == 0 && tools::notes_open() {
+                let s = app.canvas.scale();
+                let x = f32::from(lp.0 as i16) / s;
+                let y = f32::from((lp.0 >> 16) as i16) / s;
+                if notes::drag(x, y) {
+                    app.render(hwnd);
+                }
+            }
         }),
         WM_LBUTTONDOWN => with_app(|app| {
             if app.tab == 1
@@ -327,6 +346,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 && media_page::press(lp, app.canvas.scale(), app.width())
             {
                 app.render(hwnd);
+            }
+            if app.tab == 0 && app.open.value >= 0.9 && tools::notes_open() {
+                let s = app.canvas.scale();
+                let x = f32::from(lp.0 as i16) / s;
+                let y = f32::from((lp.0 >> 16) as i16) / s;
+                if notes::press(x, y, app.width()) {
+                    app.render(hwnd);
+                }
             }
         }),
         WM_MOUSELEAVE => with_app(|app| {
@@ -345,6 +372,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             };
             if app.typing(hwnd) && typed.is_some_and(handle) {
                 app.render(hwnd);
+                if notes::animating() {
+                    animate(hwnd);
+                }
             }
         }),
         // clicked somewhere else while typing: close the panel
@@ -407,6 +437,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             let _ = SetForegroundWindow(hwnd);
                             let _ = SetFocus(Some(hwnd));
                         }
+                    }
+                    app.fit(hwnd);
+                    if notes::animating() {
+                        animate(hwnd);
                     }
                     app.render(hwnd);
                     handled = true;
@@ -543,6 +577,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             system::stop_hover(hwnd);
             app.set_open(hwnd, 1.0);
         }),
+        WM_TIMER if wp.0 == notes::CARET => with_app(|app| {
+            if app.tab == 0 && tools::notes_open() && app.typing(hwnd) {
+                notes::blink();
+                app.render(hwnd);
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), notes::CARET);
+                }
+            }
+        }),
+
         // drawn twice: moving to another screen can change the DPI
         settings::WM_SETTINGS => with_app(|app| {
             app.look = Tween::ZERO;

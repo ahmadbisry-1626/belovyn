@@ -2,372 +2,662 @@ use crate::{
     fx,
     ui::{Fonts, rgba, rounded, utf16},
 };
-use std::{
-    cell::{Cell, RefCell},
-    fs,
-    path::PathBuf,
-};
+use std::{cell::RefCell, fs, path::PathBuf, time::Instant};
 use windows::{
     Win32::{
         Foundation::*,
         Graphics::{
             Direct2D::{Common::*, *},
             DirectWrite::*,
-            Dwm::*,
-            Gdi::*,
         },
-        System::LibraryLoader::GetModuleHandleW,
-        UI::{
-            Controls::EM_SETMARGINS, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::SetFocus,
-            WindowsAndMessaging::*,
-        },
+        System::{DataExchange::*, Memory::*},
+        UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, w},
+    core::BOOL,
 };
+use windows_numerics::Vector2;
 
 pub const WM_NOTES: u32 = WM_APP + 20;
+pub const CARET: usize = 0x4E07; // timer id
+
 const PAD: f32 = 16.0;
-const GAP: f32 = 8.0;
-const TOP: f32 = 114.0;
-const CARD_H: f32 = 134.0;
-const COLS: usize = 3;
-const PER_PAGE: usize = 3;
+const LIST_W: f32 = 180.0;
+const ROW_Y: f32 = 152.0;
+const STEP: f32 = 46.0;
+const ROWS: usize = 4;
+const PAPER_X: f32 = PAD + LIST_W + 8.0;
+const TX: f32 = PAPER_X + 14.0;
+const TY: f32 = 150.0;
+const TH: f32 = 178.0;
+const MOVE_MS: f32 = 260.0;
 
 const ACCENT: u32 = 0xFFC4A3;
-const INK_DARK: u32 = 0x1E1B24;
-const INK_SOFT: u32 = 0x4A4354; // body text on paper
-const INK_MAIN: u32 = 0xFFF6FA;
-const INK_SUB: u32 = 0xC8C0D6;
-const CHIP_BG: u32 = 0x2B2635;
-const BLUSH: u32 = 0xF0708F;
+const INK: u32 = 0xFFF6FA;
+const SUB: u32 = 0x9C93AD;
+const SURFACE: u32 = 0x2B2635;
+const COLORS: [u32; 4] = [0xFFC4A3, 0xFFE599, 0xB5F2D0, 0xD9C6FF];
 
-// Sticky paper: peach, butter, mint, lilac
-const PAPER: [u32; 4] = [0xFFC4A3, 0xFFE599, 0xB5F2D0, 0xD9C6FF];
-
-// Win32 COLORREF memakai format 0x00BBGGRR
-const BACK: COLORREF = COLORREF(0x241B1E); // #1E1B24
-const TEXT: COLORREF = COLORREF(0xFAF6FF); // #FFF6FA
-
+#[derive(Clone)]
 struct Note {
     id: u64,
     pinned: bool,
     text: String,
 }
 
-thread_local! {
-    static NOTES: RefCell<Vec<Note>> = const { RefCell::new(Vec::new()) };
-    static PAGE: Cell<usize> = const { Cell::new(0) };
-    static NEXT: Cell<u64> = const { Cell::new(1) };
-    static OWNER: Cell<isize> = const { Cell::new(0) };
-    static EDITOR: Cell<isize> = const { Cell::new(0) };
-    static EDIT: Cell<isize> = const { Cell::new(0) };
-    static CURRENT: Cell<u64> = const { Cell::new(0) };
-    static PAINT: Cell<(isize, isize)> = const { Cell::new((0, 0)) };
+struct Anim {
+    at: Instant,
+    from: Vec<(u64, usize)>,
+    ghost: Option<(Note, usize)>,
 }
 
-fn handle(value: isize) -> HWND {
-    HWND(value as *mut _)
+#[derive(Default)]
+struct State {
+    owner: isize,
+    notes: Vec<Note>,
+    next: u64,
+    cur: u64, // 0 = blank draft, created on first keystroke
+    query: String,
+    searching: bool,
+    caret: usize, // byte offsets
+    anchor: usize,
+    undo: Vec<(String, usize)>,
+    redo: Vec<(String, usize)>,
+    typed: Option<Instant>,
+    top: usize,
+    scroll: f32,
+    follow: bool,
+    dragging: bool,
+    hide_caret: bool,
+    anim: Option<Anim>,
+    trash: Option<(Note, Instant)>,
+    layout: Option<IDWriteTextLayout>,
+    qcaret: usize,
+    qanchor: usize,
+}
+
+thread_local!(static S: RefCell<State> = RefCell::default());
+
+fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    S.with_borrow_mut(f)
 }
 
 fn file() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("APPDATA")?).join(r"Belovyn\notes.dat"))
 }
 
-fn next_id() -> u64 {
-    let id = NEXT.get();
-    NEXT.set(id + 1);
-    id
+fn u16_at(s: &str, byte: usize) -> u32 {
+    s[..byte].encode_utf16().count() as u32
 }
 
-fn persist(notes: &[Note]) {
-    let Some(path) = file() else { return };
-    if let Some(folder) = path.parent() {
-        let _ = fs::create_dir_all(folder);
+fn byte_at(s: &str, units: u32) -> usize {
+    let mut n = 0;
+    for (i, c) in s.char_indices() {
+        if n >= units {
+            return i;
+        }
+        n += c.len_utf16() as u32;
     }
-    let records: Vec<String> = notes
-        .iter()
-        .filter(|n| !n.text.trim().is_empty())
-        .map(|n| format!("{}{}", u8::from(n.pinned), n.text))
-        .collect();
-    let _ = fs::write(path, records.join("\0"));
+    s.len()
 }
 
-fn sort(notes: &mut [Note]) {
-    notes.sort_by_key(|n| !n.pinned);
+fn prev(s: &str, i: usize) -> usize {
+    s[..i].char_indices().next_back().map_or(0, |c| c.0)
 }
 
-fn redraw() {
-    unsafe {
-        let _ = PostMessageW(Some(handle(OWNER.get())), WM_NOTES, WPARAM(0), LPARAM(0));
+fn after(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(i, |c| i + c.len_utf8())
+}
+
+fn shift() -> bool {
+    unsafe { GetKeyState(i32::from(VK_SHIFT.0)) < 0 }
+}
+
+impl State {
+    fn text(&self) -> String {
+        self.notes
+            .iter()
+            .find(|n| n.id == self.cur)
+            .map_or(String::new(), |n| n.text.clone())
+    }
+
+    fn visible(&self) -> Vec<&Note> {
+        let q = self.query.to_lowercase();
+        self.notes
+            .iter()
+            .filter(|n| n.text.to_lowercase().contains(&q))
+            .collect()
+    }
+
+    fn positions(&self) -> Vec<(u64, usize)> {
+        self.visible()
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (n.id, i))
+            .collect()
+    }
+
+    fn animate_from(&mut self, from: Vec<(u64, usize)>, ghost: Option<(Note, usize)>) {
+        if ghost.is_some() || from != self.positions() {
+            self.anim = Some(Anim {
+                at: Instant::now(),
+                from,
+                ghost,
+            });
+        }
+    }
+
+    fn sort(&mut self) {
+        self.notes.sort_by_key(|n| !n.pinned);
+    }
+
+    fn persist(&self) {
+        let Some(path) = file() else { return };
+        if let Some(folder) = path.parent() {
+            let _ = fs::create_dir_all(folder);
+        }
+        let records: Vec<String> = self
+            .notes
+            .iter()
+            .filter(|n| !n.text.trim().is_empty())
+            .map(|n| format!("{}{}", u8::from(n.pinned), n.text))
+            .collect();
+        let _ = fs::write(path, records.join("\0"));
+    }
+
+    fn query_selection(&self) -> (usize, usize) {
+        (self.qcaret.min(self.qanchor), self.qcaret.max(self.qanchor))
+    }
+
+    fn clear_query(&mut self) {
+        self.query.clear();
+        (self.qcaret, self.qanchor, self.top) = (0, 0, 0);
+    }
+
+    fn type_query(&mut self, new: &str) {
+        let (a, b) = self.query_selection();
+        self.query.replace_range(a..b, new);
+        self.qcaret = a + new.len();
+        (self.qanchor, self.top) = (self.qcaret, 0);
+    }
+
+    fn search_key(&mut self, c: char) {
+        let (a, b) = self.query_selection();
+        match c {
+            '\u{1}' => (self.qanchor, self.qcaret) = (0, self.query.len()),
+            '\u{3}' | '\u{18}' => {
+                if a != b {
+                    copy(self.owner, &self.query[a..b]);
+                    if c == '\u{18}' {
+                        self.type_query("");
+                    }
+                }
+            }
+            '\u{16}' => {
+                if let Some(t) = paste(self.owner) {
+                    self.type_query(&t.replace('\n', " "));
+                }
+            }
+            '\u{8}' | '\u{7f}' => {
+                if a == b {
+                    self.qanchor = if c == '\u{8}' {
+                        prev(&self.query, self.qcaret)
+                    } else {
+                        let head = self.query[..self.qcaret].trim_end();
+                        head.rfind(char::is_whitespace)
+                            .map_or(0, |i| after(head, i))
+                    };
+                }
+                self.type_query("");
+            }
+            '\r' => {
+                if let Some(id) = self.visible().first().map(|n| n.id) {
+                    self.open(id);
+                }
+            }
+            _ if !c.is_control() => self.type_query(c.encode_utf8(&mut [0; 4])),
+            _ => {}
+        }
+    }
+
+    fn search_keydown(&mut self, vk: u32) -> bool {
+        let (a, b) = self.query_selection();
+        let select = shift();
+        let to = match VIRTUAL_KEY(vk as u16) {
+            VK_LEFT if a != b && !select => a,
+            VK_RIGHT if a != b && !select => b,
+            VK_LEFT => prev(&self.query, self.qcaret),
+            VK_RIGHT => after(&self.query, self.qcaret),
+            VK_HOME => 0,
+            VK_END => self.query.len(),
+            VK_DELETE => {
+                if a == b {
+                    self.qanchor = after(&self.query, self.qcaret);
+                }
+                self.type_query("");
+                return true;
+            }
+            _ => return false,
+        };
+        self.qcaret = to;
+        if !select {
+            self.qanchor = to;
+        }
+        self.hide_caret = false;
+        true
+    }
+
+    fn open(&mut self, id: u64) {
+        self.notes
+            .retain(|n| n.id == id || !n.text.trim().is_empty());
+        self.cur = id;
+        self.caret = self.text().len();
+        self.anchor = self.caret;
+        self.undo.clear();
+        self.redo.clear();
+        self.scroll = 0.0;
+        self.follow = true;
+        self.searching = false;
+    }
+
+    fn put(&mut self, text: String, caret: usize) {
+        if self.cur == 0 {
+            if text.is_empty() {
+                return;
+            }
+            self.next += 1;
+            self.cur = self.next;
+            self.notes.insert(
+                0,
+                Note {
+                    id: self.cur,
+                    pinned: false,
+                    text: String::new(),
+                },
+            );
+        }
+        let from = self.positions();
+        if let Some(i) = self.notes.iter().position(|n| n.id == self.cur) {
+            let mut note = self.notes.remove(i);
+            note.text = text;
+            self.notes.insert(0, note);
+            self.sort();
+        }
+        self.animate_from(from, None);
+        (self.caret, self.anchor, self.follow) = (caret, caret, true);
+        self.persist();
+    }
+
+    fn selection(&self) -> (usize, usize) {
+        (self.caret.min(self.anchor), self.caret.max(self.anchor))
+    }
+
+    fn snapshot(&mut self) {
+        self.undo.push((self.text(), self.caret));
+        if self.undo.len() > 100 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+
+    fn replace(&mut self, new: &str) {
+        let (a, b) = self.selection();
+        let mut text = self.text();
+        text.replace_range(a..b, new);
+        self.put(text, a + new.len());
+    }
+
+    fn history(&mut self, redo: bool) {
+        let step = if redo {
+            self.redo.pop()
+        } else {
+            self.undo.pop()
+        };
+        let Some((text, caret)) = step else { return };
+        let now = (self.text(), self.caret);
+        if redo {
+            self.undo.push(now)
+        } else {
+            self.redo.push(now)
+        }
+        self.put(text, caret);
+    }
+
+    fn move_to(&mut self, to: usize) {
+        self.caret = to;
+        if !shift() {
+            self.anchor = to;
+        }
+        (self.follow, self.typed, self.hide_caret) = (true, None, false);
+    }
+
+    fn point(&self, x: f32, y: f32) -> Option<usize> {
+        let layout = self.layout.as_ref()?;
+        let (mut trail, mut inside) = (BOOL(0), BOOL(0));
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            layout
+                .HitTestPoint(x, y, &mut trail, &mut inside, &mut m)
+                .ok()?
+        };
+        let text = self.text();
+        let at = byte_at(&text, m.textPosition);
+        if !trail.as_bool() || text[at..].starts_with('\n') {
+            return Some(at);
+        }
+        Some(byte_at(&text, m.textPosition + m.length))
+    }
+
+    fn caret_box(&self, text: &str) -> (f32, f32, f32) {
+        let (mut x, mut y) = (0.0, 0.0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        if let Some(l) = &self.layout {
+            unsafe {
+                let _ =
+                    l.HitTestTextPosition(u16_at(text, self.caret), false, &mut x, &mut y, &mut m);
+            }
+        }
+        (x, y, m.height.max(18.0))
     }
 }
 
 pub fn start(owner: HWND) {
-    OWNER.set(owner.0 as isize);
-    let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else {
-        return;
-    };
-    let notes = data
-        .split('\0')
-        .filter(|r| r.len() > 1)
-        .map(|r| Note {
-            id: next_id(),
-            pinned: r.starts_with('1'),
-            text: r[1..].to_string(),
-        })
+    with(|s| {
+        s.owner = owner.0 as isize;
+        let Some(data) = file().and_then(|p| fs::read_to_string(p).ok()) else {
+            return;
+        };
+        for r in data.split('\0').filter(|r| r.len() > 1) {
+            s.next += 1;
+            s.notes.push(Note {
+                id: s.next,
+                pinned: r.starts_with('1'),
+                text: r[1..].replace("\r\n", "\n"),
+            });
+        }
+    });
+}
+
+pub fn enter() {
+    with(|s| {
+        s.clear_query();
+        let id = s.notes.first().map_or(0, |n| n.id);
+        s.open(id);
+    });
+}
+
+pub fn finish() {
+    with(|s| {
+        s.notes.retain(|n| !n.text.trim().is_empty());
+        s.persist();
+        s.dragging = false;
+    });
+}
+
+pub fn blink() {
+    with(|s| s.hide_caret = !s.hide_caret);
+}
+
+pub fn animating() -> bool {
+    with(|s| {
+        s.anim
+            .as_ref()
+            .is_some_and(|a| a.at.elapsed().as_millis() < 300)
+    })
+}
+
+fn copy(owner: isize, text: &str) {
+    let wide: Vec<u16> = text
+        .replace('\n', "\r\n")
+        .encode_utf16()
+        .chain([0])
         .collect();
-    NOTES.set(notes);
-}
-
-fn editor_text() -> String {
-    let edit = handle(EDIT.get());
     unsafe {
-        let mut buffer = vec![0u16; GetWindowTextLengthW(edit) as usize + 1];
-        let length = GetWindowTextW(edit, &mut buffer) as usize;
-        String::from_utf16_lossy(&buffer[..length])
+        if OpenClipboard(Some(HWND(owner as *mut _))).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(mem) = GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2) {
+            let to = GlobalLock(mem).cast::<u16>();
+            if !to.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), to, wide.len());
+                let _ = GlobalUnlock(mem);
+                let _ = SetClipboardData(13, Some(HANDLE(mem.0))); // CF_UNICODETEXT
+            }
+        }
+        let _ = CloseClipboard();
     }
 }
 
-fn save() {
-    if EDITOR.get() == 0 {
-        return;
+fn paste(owner: isize) -> Option<String> {
+    unsafe {
+        OpenClipboard(Some(HWND(owner as *mut _))).ok()?;
+        let text = GetClipboardData(13).ok().and_then(|h| {
+            let mem = HGLOBAL(h.0);
+            let from = GlobalLock(mem).cast::<u16>();
+            if from.is_null() {
+                return None;
+            }
+            let mut len = 0;
+            while *from.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(from, len));
+            let _ = GlobalUnlock(mem);
+            Some(s.replace("\r\n", "\n").replace('\0', ""))
+        });
+        let _ = CloseClipboard();
+        text
     }
-    let (id, text) = (CURRENT.get(), editor_text());
-    NOTES.with_borrow_mut(|notes| {
-        let Some(i) = notes.iter().position(|n| n.id == id) else {
-            return;
+}
+
+pub fn key(c: char) -> bool {
+    with(|s| {
+        s.hide_caret = false;
+        match c {
+            '\u{e}' => s.open(0), // Ctrl+N
+            '\u{6}' => {
+                s.searching = true;
+                (s.qanchor, s.qcaret) = (0, s.query.len());
+            }
+            '\u{1b}' => {
+                s.clear_query();
+                s.searching = false;
+            }
+            _ if s.searching => s.search_key(c),
+            '\u{1}' => (s.anchor, s.caret) = (0, s.text().len()),
+            '\u{3}' | '\u{18}' => {
+                let (a, b) = s.selection();
+                if a != b {
+                    copy(s.owner, &s.text()[a..b]);
+                    if c == '\u{18}' {
+                        s.snapshot();
+                        s.replace("");
+                    }
+                }
+            }
+            '\u{16}' => {
+                if let Some(t) = paste(s.owner) {
+                    s.snapshot();
+                    s.replace(&t);
+                }
+            }
+            '\u{1a}' => s.history(false),
+            '\u{19}' => s.history(true),
+            '\u{8}' | '\u{7f}' => {
+                let text = s.text();
+                if s.caret == s.anchor {
+                    s.anchor = if c == '\u{8}' {
+                        prev(&text, s.caret)
+                    } else {
+                        let head = text[..s.caret].trim_end();
+                        head.rfind(char::is_whitespace)
+                            .map_or(0, |i| after(head, i))
+                    };
+                }
+                s.snapshot();
+                s.replace("");
+            }
+            '\r' => {
+                let text = s.text();
+                let line = text[..s.caret].rsplit('\n').next().unwrap_or("");
+                let bullet = if line.starts_with("- ") { "\n- " } else { "\n" };
+                s.snapshot();
+                s.replace(bullet);
+            }
+            _ if c == '\t' || !c.is_control() => {
+                // one undo step per word or pause
+                if c == ' ' || s.typed.is_none_or(|t| t.elapsed().as_millis() > 800) {
+                    s.snapshot();
+                }
+                s.typed = Some(Instant::now());
+                let mut buffer = [0; 4];
+                s.replace(if c == '\t' {
+                    "    "
+                } else {
+                    c.encode_utf8(&mut buffer)
+                });
+            }
+            _ => {}
+        }
+        true
+    })
+}
+
+pub fn keydown(vk: u32) -> bool {
+    with(|s| {
+        if s.searching {
+            return s.search_keydown(vk);
+        }
+        let text = s.text();
+        let (x, y, h) = s.caret_box(&text);
+        let (a, b) = s.selection();
+        let to = match VIRTUAL_KEY(vk as u16) {
+            VK_LEFT if a != b && !shift() => Some(a),
+            VK_RIGHT if a != b && !shift() => Some(b),
+            VK_LEFT => Some(prev(&text, s.caret)),
+            VK_RIGHT => Some(after(&text, s.caret)),
+            VK_UP => s.point(x, y - h / 2.0),
+            VK_DOWN => s.point(x, y + h * 1.5),
+            VK_HOME => s.point(0.0, y + h / 2.0),
+            VK_END => s.point(10_000.0, y + h / 2.0),
+            VK_DELETE => {
+                if a == b {
+                    s.anchor = after(&text, s.caret);
+                }
+                s.snapshot();
+                s.replace("");
+                return true;
+            }
+            _ => None,
         };
-        if notes[i].text == text {
-            return;
-        }
-        let mut note = notes.remove(i);
-        note.text = text;
-        notes.insert(0, note);
-        sort(notes);
-        persist(notes);
-    });
-    redraw();
+        to.map(|i| s.move_to(i)).is_some()
+    })
 }
 
-unsafe extern "system" fn editor_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_SIZE => {
-                let (w, h) = ((lp.0 & 0xffff) as i32, ((lp.0 >> 16) & 0xffff) as i32);
-                let _ = MoveWindow(handle(EDIT.get()), 0, 0, w, h, true);
+pub fn press(x: f32, y: f32, width: f32) -> bool {
+    with(|s| {
+        let hit = (PAPER_X..width - PAD).contains(&x) && (TY..TY + TH).contains(&y);
+        if hit {
+            s.searching = false;
+            if let Some(i) = s.point(x - TX, y - TY + s.scroll) {
+                s.move_to(i);
+                s.dragging = true;
             }
-            WM_SETFOCUS => {
-                let _ = SetFocus(Some(handle(EDIT.get())));
-            }
-            WM_CTLCOLOREDIT => {
-                let dc = HDC(wp.0 as *mut _);
-                SetTextColor(dc, TEXT);
-                SetBkColor(dc, BACK);
-                return LRESULT(PAINT.get().0);
-            }
-            WM_ACTIVATE if wp.0 & 0xffff == 0 => save(),
-            WM_ENDSESSION if wp.0 != 0 => save(),
-            WM_DESTROY => {
-                save();
-                EDITOR.set(0);
-                let (brush, font) = PAINT.get();
-                let _ = DeleteObject(HGDIOBJ(brush as *mut _));
-                let _ = DeleteObject(HGDIOBJ(font as *mut _));
-            }
-            _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
-    }
-    LRESULT(0)
+        hit
+    })
 }
 
-fn create_editor() -> windows::core::Result<()> {
-    unsafe {
-        let owner = handle(OWNER.get());
-        let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let class = WNDCLASSW {
-            lpfnWndProc: Some(editor_proc),
-            hInstance: instance,
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            lpszClassName: w!("BelovynNote"),
-            ..Default::default()
+pub fn drag(x: f32, y: f32) -> bool {
+    with(|s| {
+        if !s.dragging {
+            return false;
+        }
+        let Some(i) = s.point(x - TX, y - TY + s.scroll) else {
+            return false;
         };
-        RegisterClassW(&class);
-
-        let scale = GetDpiForWindow(owner) as f32 / 96.0;
-        let px = |v: f32| (v * scale).round() as i32;
-        let (width, height) = (px(420.0), px(300.0));
-        let editor = CreateWindowExW(
-            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            class.lpszClassName,
-            w!("Belovyn Note"),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_THICKFRAME,
-            (GetSystemMetrics(SM_CXSCREEN) - width) / 2,
-            px(70.0),
-            width,
-            height,
-            Some(owner),
-            None,
-            Some(instance),
-            None,
-        )?;
-        let dark = windows::core::BOOL(1);
-        let _ = DwmSetWindowAttribute(
-            editor,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            (&raw const dark).cast(),
-            size_of::<windows::core::BOOL>() as u32,
-        );
-
-        let font = CreateFontW(
-            -px(15.0),
-            0,
-            0,
-            0,
-            400,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            0,
-            w!("Segoe UI"),
-        );
-        PAINT.set((CreateSolidBrush(BACK).0 as isize, font.0 as isize));
-
-        let mut area = RECT::default();
-        GetClientRect(editor, &mut area)?;
-        let style = WINDOW_STYLE((ES_MULTILINE | ES_AUTOVSCROLL) as u32) | WS_CHILD | WS_VISIBLE;
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            PCWSTR::null(),
-            style,
-            0,
-            0,
-            area.right,
-            area.bottom,
-            Some(editor),
-            None,
-            Some(instance),
-            None,
-        )?;
-        SendMessageW(
-            edit,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
-        let margin = px(12.0) as isize;
-        SendMessageW(
-            edit,
-            EM_SETMARGINS,
-            Some(WPARAM(3)),
-            Some(LPARAM(margin | (margin << 16))),
-        );
-        EDITOR.set(editor.0 as isize);
-        EDIT.set(edit.0 as isize);
-    }
-    Ok(())
+        (s.caret, s.follow) = (i, true);
+        true
+    })
 }
 
-fn open(id: u64) {
-    if EDITOR.get() == 0 {
-        if let Err(e) = create_editor() {
-            eprintln!("note editor failed: {e}");
-            return;
-        }
-    } else {
-        save();
-    }
-    CURRENT.set(id);
-    let text = NOTES.with_borrow(|n| n.iter().find(|n| n.id == id).map(|n| n.text.clone()));
-    let text: Vec<u16> = text.unwrap_or_default().encode_utf16().chain([0]).collect();
-    unsafe {
-        let _ = SetWindowTextW(handle(EDIT.get()), PCWSTR(text.as_ptr()));
-        let _ = ShowWindow(handle(EDITOR.get()), SW_SHOW);
-        let _ = SetForegroundWindow(handle(EDITOR.get()));
-        let _ = SetFocus(Some(handle(EDIT.get())));
-    }
-}
-
-fn create_new_note() {
-    save();
-    let id = next_id();
-    NOTES.with_borrow_mut(|notes| {
-        notes.retain(|n| !n.text.trim().is_empty());
-        notes.insert(
-            0,
-            Note {
-                id,
-                pinned: false,
-                text: String::new(),
-            },
-        );
-        sort(notes);
-    });
-    PAGE.set(0);
-    open(id);
-}
-
-fn wrap_lines(raw: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for word in raw.split_whitespace() {
-        let fits = lines
-            .last()
-            .is_some_and(|l| l.chars().count() + word.chars().count() < max_chars);
-
-        if !fits && lines.len() < max_lines {
-            lines.push(word.chars().take(max_chars).collect());
-        } else if let Some(line) = lines.last_mut() {
-            if !fits {
-                line.push('\u{2026}');
-                break;
+pub fn click(x: f32, y: f32, width: f32) {
+    let right = width - PAD;
+    let hit = |r: [f32; 4]| (r[0]..r[0] + r[2]).contains(&x) && (r[1]..r[1] + r[3]).contains(&y);
+    with(|s| {
+        s.dragging = false;
+        s.hide_caret = false;
+        if hit([right - 66.0, 88.0, 66.0, 20.0]) {
+            s.clear_query();
+            s.open(0);
+        } else if hit([PAD, 116.0, LIST_W, 28.0]) {
+            s.searching = true;
+            (s.qcaret, s.qanchor) = (s.query.len(), s.query.len());
+        } else if hit([right - 58.0, 122.0, 22.0, 20.0]) {
+            let from = s.positions();
+            if let Some(n) = s.notes.iter_mut().find(|n| n.id == s.cur) {
+                n.pinned = !n.pinned;
             }
-            line.push(' ');
-            line.push_str(word);
+            s.sort();
+            s.top = 0;
+            s.animate_from(from, None);
+            s.persist();
+        } else if hit([right - 32.0, 122.0, 22.0, 20.0]) {
+            let from = s.positions();
+            let Some(i) = s.notes.iter().position(|n| n.id == s.cur) else {
+                return;
+            };
+            let row = from.iter().find(|p| p.0 == s.cur).map_or(0, |p| p.1);
+            let note = s.notes.remove(i);
+            s.trash = Some((note.clone(), Instant::now()));
+            let next = s
+                .visible()
+                .get(row)
+                .or(s.visible().last())
+                .map_or(0, |n| n.id);
+            s.open(next);
+            s.animate_from(from, Some((note, row)));
+            s.persist();
+        } else if s
+            .trash
+            .as_ref()
+            .is_some_and(|t| t.1.elapsed().as_secs() < 5)
+            && hit([PAD, 308.0, LIST_W, 30.0])
+        {
+            let from = s.positions();
+            if let Some((note, _)) = s.trash.take() {
+                let id = note.id;
+                s.notes.insert(0, note);
+                s.sort();
+                s.open(id);
+                s.animate_from(from, None);
+                s.persist();
+            }
+        } else if (PAD..PAD + LIST_W).contains(&x) && y >= ROW_Y {
+            let row = s.top + ((y - ROW_Y) / STEP) as usize;
+            if let Some(id) = s.visible().get(row).map(|n| n.id) {
+                s.open(id);
+            }
         }
-    }
-    lines
+    });
 }
 
-fn card_rect(vis: usize, width: f32, has_scroll: bool) -> (f32, f32, f32, f32) {
-    let right_margin = if has_scroll { PAD + 10.0 } else { PAD };
-    let total_w = width - PAD - right_margin;
-    let cw = (total_w - GAP * (COLS as f32 - 1.0)) / COLS as f32;
-    let cx = PAD + (cw + GAP) * vis as f32;
-    (cx, TOP, cw, CARD_H)
-}
-
-/// A tiny face: asleep on normal notes, wide awake on pinned ones.
-fn buddy(
-    target: &ID2D1RenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    x: f32,
-    y: f32,
-    awake: bool,
-    alpha: f32,
-) {
-    let dot = |dx: f32, dy: f32, w: f32, h: f32, color: u32, a: f32| unsafe {
-        brush.SetColor(&rgba(color, a * alpha));
-        target.FillRoundedRectangle(&rounded(x + dx, y + dy, w, h, w.min(h) / 2.0), brush);
-    };
-
-    dot(0.0, 0.0, 30.0, 20.0, 0xFFFFFF, 0.75); // face
-    if awake {
-        dot(7.0, 5.0, 4.0, 6.0, INK_DARK, 1.0);
-        dot(19.0, 5.0, 4.0, 6.0, INK_DARK, 1.0);
-        dot(8.0, 6.0, 2.0, 2.0, 0xFFFFFF, 1.0); // sparkle
-        dot(20.0, 6.0, 2.0, 2.0, 0xFFFFFF, 1.0);
-    } else {
-        dot(6.0, 8.0, 6.0, 2.0, INK_DARK, 0.85);
-        dot(18.0, 8.0, 6.0, 2.0, INK_DARK, 0.85);
-    }
-    dot(3.0, 12.0, 5.0, 3.0, BLUSH, 0.7);
-    dot(22.0, 12.0, 5.0, 3.0, BLUSH, 0.7);
-    dot(13.0, 13.0, 4.0, 2.0, INK_DARK, 0.8); // mouth
+pub fn scroll(down: bool) {
+    let (x, _) = fx::mouse_pos();
+    with(|s| {
+        if x < PAPER_X {
+            let max = s.visible().len().saturating_sub(ROWS);
+            s.top = if down {
+                s.top + 1
+            } else {
+                s.top.saturating_sub(1)
+            }
+            .min(max);
+        } else {
+            s.follow = false;
+            s.scroll = (s.scroll + if down { 36.0 } else { -36.0 }).max(0.0);
+        }
+    });
 }
 
 pub fn draw(
@@ -377,276 +667,325 @@ pub fn draw(
     width: f32,
     alpha: f32,
 ) {
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, r: [f32; 4]| unsafe {
-        brush.SetColor(&rgba(color, alpha));
-        target.DrawText(
-            &utf16(s),
-            format,
-            &D2D_RECT_F {
-                left: r[0],
-                top: r[1],
-                right: r[2],
-                bottom: r[3],
-            },
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
-    };
+    let right = width - PAD;
     let fill = |r: [f32; 4], radius: f32, color: u32, a: f32| unsafe {
         brush.SetColor(&rgba(color, a * alpha));
         target.FillRoundedRectangle(&rounded(r[0], r[1], r[2], r[3], radius), brush);
     };
+    let text = |t: &str, f: &IDWriteTextFormat, color: u32, a: f32, r: [f32; 4]| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        let area = D2D_RECT_F {
+            left: r[0],
+            top: r[1],
+            right: r[0] + r[2],
+            bottom: r[1] + r[3],
+        };
+        let clip = D2D1_DRAW_TEXT_OPTIONS_CLIP;
+        target.DrawText(
+            &utf16(t),
+            f,
+            &area,
+            brush,
+            clip,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    };
+    let button = |r: [f32; 4], label: &str, format: &IDWriteTextFormat, bg: u32, ink: u32| {
+        let zone = fx::zone(r);
+        fill(zone.rect, 8.0, bg, 1.0);
+        text(label, format, ink, 1.0, zone.rect);
+        zone.glow(target, brush, 8.0, alpha);
+    };
 
-    let right = width - PAD;
-
-    let back = fx::zone([PAD, 88.0, 62.0, 20.0]);
-    let [x, y, w, h] = back.rect;
-    fill(back.rect, 10.0, CHIP_BG, 1.0);
-    back.glow(target, brush, 10.0, alpha);
-    text(
-        "\u{2039} Back",
-        &fonts.mini_label,
-        INK_MAIN,
-        [x, y, x + w, y + h],
-    );
-    text(
-        "Notes",
-        &fonts.tile_title,
-        INK_MAIN,
-        [PAD + 72.0, 88.0, PAD + 124.0, 108.0],
-    );
-
-    let new = fx::zone([right - 66.0, 88.0, 66.0, 20.0]);
-    let [x, y, w, h] = new.rect;
-    fill(new.rect, 10.0, ACCENT, 1.0);
-    new.glow(target, brush, 10.0, alpha);
-    // Dark badge with a hand-drawn plus, so no font metrics can skew it
-    fill([x + 3.0, y + 3.0, 14.0, 14.0], 7.0, INK_DARK, 1.0);
-    fill([x + 6.5, y + 9.25, 7.0, 1.5], 0.75, ACCENT, 1.0);
-    fill([x + 9.25, y + 6.5, 1.5, 7.0], 0.75, ACCENT, 1.0);
-    text(
-        "New",
-        &fonts.mini_label,
-        INK_DARK,
-        [x + 17.0, y, x + w - 3.0, y + h],
-    );
-
-    NOTES.with_borrow(|notes| {
-        let visible: Vec<&Note> = notes.iter().filter(|n| !n.text.trim().is_empty()).collect();
-
-        if visible.is_empty() {
-            fill([PAD, TOP, right - PAD, CARD_H], 16.0, ACCENT, 0.10);
-            let middle = (PAD + right) / 2.0;
-            buddy(target, brush, middle - 15.0, TOP + 32.0, false, alpha);
-            text(
-                "No notes yet",
-                &fonts.body,
-                INK_MAIN,
-                [PAD, TOP + 62.0, right, TOP + 84.0],
-            );
-            text(
-                "Click here or + New to write one",
-                &fonts.mini_label,
-                INK_SUB,
-                [PAD, TOP + 88.0, right, TOP + 108.0],
-            );
-            return;
+    with(|s| {
+        unsafe {
+            let _ = SetTimer(Some(HWND(s.owner as *mut _)), CARET, 530, None);
         }
 
-        fill([PAD + 116.0, 89.0, 26.0, 18.0], 9.0, CHIP_BG, 1.0);
+        // header
+        button(
+            [PAD, 88.0, 62.0, 20.0],
+            "\u{2039} Back",
+            &fonts.mini_label,
+            SURFACE,
+            INK,
+        );
         text(
-            &visible.len().to_string(),
+            "Notes",
+            &fonts.tile_title,
+            INK,
+            1.0,
+            [PAD + 72.0, 88.0, 60.0, 20.0],
+        );
+        button(
+            [right - 66.0, 88.0, 66.0, 20.0],
+            "+ New",
             &fonts.mini_label,
             ACCENT,
-            [PAD + 116.0, 89.0, PAD + 142.0, 107.0],
+            0x1E1B24,
         );
 
-        let has_scroll = visible.len() > PER_PAGE;
-        let start = PAGE.get() * COLS;
-
-        for (vis, note) in visible.iter().skip(start).take(PER_PAGE).enumerate() {
-            let (cx, cy, cw, ch) = card_rect(vis, width, has_scroll);
-            let card = fx::zone([cx, cy, cw, ch]);
-            let [x, y, w, h] = card.rect;
-
-            // Color follows the note, so it stays when the order changes
-            fill(card.rect, 16.0, PAPER[note.id as usize % PAPER.len()], 1.0);
-            card.glow(target, brush, 16.0, alpha);
-
-            // Pin (left) and delete (right)
-            let pin = fx::zone([cx + 8.0, cy + 7.0, 22.0, 20.0]);
-            let [px, py, pw, ph] = pin.rect;
-            let (pin_bg, pin_a, pin_ink) = if note.pinned {
-                (INK_DARK, 1.0, INK_MAIN)
-            } else {
-                (INK_DARK, 0.10, INK_DARK)
-            };
-            fill(pin.rect, 7.0, pin_bg, pin_a);
-            text(
-                "\u{E718}",
-                &fonts.icon_centered,
-                pin_ink,
-                [px, py, px + pw, py + ph],
-            );
-            pin.glow(target, brush, 7.0, alpha);
-
-            let delete = fx::zone([cx + cw - 30.0, cy + 7.0, 22.0, 20.0]);
-            let [dx, dy, dw, dh] = delete.rect;
-            fill(delete.rect, 7.0, INK_DARK, 0.10);
-            text(
-                "\u{E74D}",
-                &fonts.icon_centered,
-                INK_DARK,
-                [dx, dy, dx + dw, dy + dh],
-            );
-            delete.glow(target, brush, 7.0, alpha);
-
-            let trimmed = note.text.trim();
-            let (first, rest) = trimmed.split_once('\n').unwrap_or((trimmed, ""));
-            let mut title: String = first.trim().chars().take(20).collect();
-            let long_title = first.trim().chars().count() > 20;
-            if long_title {
-                title.push('\u{2026}');
+        // search
+        let search = fx::zone([PAD, 116.0, LIST_W, 28.0]);
+        fill(
+            search.rect,
+            10.0,
+            SURFACE,
+            if s.searching { 1.0 } else { 0.6 },
+        );
+        text(
+            "\u{E721}",
+            &fonts.icon_centered,
+            SUB,
+            1.0,
+            [PAD + 4.0, 116.0, 24.0, 28.0],
+        );
+        let (x, w) = (PAD + 32.0, LIST_W - 40.0);
+        let measure = |end: usize| unsafe {
+            let mut m = DWRITE_TEXT_METRICS::default();
+            let part = utf16(&s.query[..end]);
+            if let Ok(l) = fonts
+                .dwrite
+                .CreateTextLayout(&part, &fonts.label, 2000.0, 28.0)
+            {
+                let _ = l.GetMetrics(&mut m);
             }
-            text(
-                &title,
-                &fonts.tile_title,
-                INK_DARK,
-                [x + 12.0, y + 34.0, x + w - 10.0, y + 52.0],
-            );
-
-            let body = if rest.trim().is_empty() && long_title {
-                first
-            } else {
-                rest
+            m.widthIncludingTrailingWhitespace
+        };
+        let cx = measure(s.qcaret);
+        // long searches slide left so the cursor stays visible
+        let left = x - (cx - w + 2.0).max(0.0);
+        unsafe {
+            let clip = D2D_RECT_F {
+                left: x,
+                top: 116.0,
+                right: x + w,
+                bottom: 144.0,
             };
-            for (i, line) in wrap_lines(body, 23, 3).iter().enumerate() {
-                let top = y + 55.0 + 15.0 * i as f32;
-                text(
-                    line,
-                    &fonts.tile_sub,
-                    INK_SOFT,
-                    [x + 12.0, top, x + w - 10.0, top + 15.0],
+            target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        }
+        if s.query.is_empty() && !s.searching {
+            text("Search notes", &fonts.label, SUB, 1.0, [x, 116.0, w, 28.0]);
+        } else {
+            let (a, b) = s.query_selection();
+            if s.searching && a != b {
+                let from = measure(a);
+                fill(
+                    [left + from, 121.0, measure(b) - from, 18.0],
+                    2.0,
+                    ACCENT,
+                    0.3,
                 );
             }
-
-            let words = trimmed.split_whitespace().count();
-            let meta = match words {
-                1 => "1 word".to_string(),
-                n => format!("{n} words"),
-            };
             text(
-                &meta,
-                &fonts.tile_sub,
-                INK_SOFT,
-                [x + 12.0, y + h - 24.0, x + w - 48.0, y + h - 8.0],
-            );
-            buddy(
-                target,
-                brush,
-                x + w - 40.0,
-                y + h - 28.0,
-                note.pinned,
-                alpha,
-            );
-        }
-
-        if has_scroll {
-            let pages = visible.len().div_ceil(COLS);
-            let thumb_h = (CARD_H / pages as f32).max(26.0);
-            let progress = PAGE.get() as f32 / (pages - 1).max(1) as f32;
-            fill([right - 4.0, TOP, 4.0, CARD_H], 2.0, CHIP_BG, 1.0);
-            fill(
-                [
-                    right - 4.0,
-                    TOP + (CARD_H - thumb_h) * progress,
-                    4.0,
-                    thumb_h,
-                ],
-                2.0,
-                ACCENT,
+                &s.query,
+                &fonts.label,
+                INK,
                 1.0,
+                [left, 116.0, 2000.0, 28.0],
+            );
+            if s.searching && !s.hide_caret {
+                fill([left + cx, 122.0, 1.5, 16.0], 0.75, ACCENT, 1.0);
+            }
+        }
+        unsafe {
+            target.PopAxisAlignedClip();
+        }
+
+        // list
+        let t = s.anim.as_ref().map_or(1.0, |a| {
+            if crate::prefs::read(|p| p.animations) {
+                (a.at.elapsed().as_secs_f32() * 1000.0 / MOVE_MS).min(1.0)
+            } else {
+                1.0
+            }
+        });
+        let ease = 1.0 - (1.0 - t).powi(3);
+        let row = |n: &Note, y: f32, x: f32, a: f32| {
+            let selected = n.id == s.cur;
+            fill(
+                [x, y, LIST_W, 42.0],
+                10.0,
+                SURFACE,
+                a * if selected { 1.0 } else { 0.45 },
+            );
+            let color = COLORS[n.id as usize % COLORS.len()];
+            fill([x + 7.0, y + 10.0, 3.0, 22.0], 1.5, color, a);
+            let mut lines = n.text.lines().filter(|l| !l.trim().is_empty());
+            let title = lines.next().unwrap_or("New note");
+            let preview = lines.next().unwrap_or("No additional text");
+            text(
+                title,
+                &fonts.tile_title,
+                INK,
+                a,
+                [x + 18.0, y + 5.0, LIST_W - 44.0, 17.0],
+            );
+            text(
+                preview,
+                &fonts.tile_sub,
+                SUB,
+                a,
+                [x + 18.0, y + 22.0, LIST_W - 28.0, 15.0],
+            );
+            if n.pinned {
+                text(
+                    "\u{E840}",
+                    &fonts.icon_centered,
+                    color,
+                    a,
+                    [x + LIST_W - 24.0, y + 4.0, 18.0, 18.0],
+                );
+            }
+        };
+        let list = s.visible();
+        if list.is_empty() {
+            let hint = if s.query.is_empty() {
+                "No notes yet"
+            } else {
+                "No matches"
+            };
+            text(hint, &fonts.body, SUB, 1.0, [PAD, ROW_Y, LIST_W, 42.0]);
+        }
+        for (i, n) in list.iter().enumerate().skip(s.top).take(ROWS) {
+            let target_y = ROW_Y + STEP * (i - s.top) as f32;
+            let old = s
+                .anim
+                .as_ref()
+                .and_then(|a| a.from.iter().find(|p| p.0 == n.id));
+            let y = old.map_or(target_y, |p| {
+                let from = ROW_Y + STEP * (p.1 as f32 - s.top as f32);
+                from + (target_y - from) * ease
+            });
+            let zone = fx::zone([PAD, y, LIST_W, 42.0]);
+            row(n, y, PAD, 1.0);
+            zone.glow(target, brush, 10.0, alpha);
+        }
+        // deleted row slides away
+        if let Some((n, i)) = s.anim.as_ref().and_then(|a| a.ghost.as_ref()) {
+            if t < 1.0 {
+                let y = ROW_Y + STEP * i.saturating_sub(s.top) as f32;
+                row(n, y, PAD - 40.0 * ease, 1.0 - ease);
+            }
+        }
+        if s.trash
+            .as_ref()
+            .is_some_and(|x| x.1.elapsed().as_secs() < 5)
+        {
+            button(
+                [PAD, 308.0, LIST_W, 30.0],
+                "Note deleted  \u{00B7}  Undo",
+                &fonts.mini_label,
+                0x46405A,
+                INK,
             );
         }
-    });
-}
 
-fn listed() -> Vec<u64> {
-    NOTES.with_borrow(|n| {
-        n.iter()
-            .filter(|n| !n.text.trim().is_empty())
-            .map(|n| n.id)
-            .collect()
-    })
-}
-
-pub fn click(x: f32, y: f32, width: f32) {
-    let right = width - PAD;
-
-    if (86.0..108.0).contains(&y) && x >= right - 68.0 {
-        create_new_note();
-        return;
-    }
-
-    let ids = listed();
-    if ids.is_empty() {
-        if (TOP..=TOP + CARD_H).contains(&y) && (PAD..=right).contains(&x) {
-            create_new_note();
-        }
-        return;
-    }
-
-    let has_scroll = ids.len() > PER_PAGE;
-    let start = PAGE.get() * COLS;
-
-    for vis in 0..PER_PAGE {
-        let Some(&id) = ids.get(start + vis) else {
-            break;
+        // paper
+        let paper_w = right - PAPER_X;
+        fill([PAPER_X, 116.0, paper_w, 222.0], 14.0, SURFACE, 0.6);
+        let body = s.text();
+        let words = body.split_whitespace().count();
+        let status = if words == 0 {
+            "New note".into()
+        } else {
+            format!("{words} words  \u{00B7}  Saved")
         };
-        let (cx, cy, cw, ch) = card_rect(vis, width, has_scroll);
-        if !(cx..=cx + cw).contains(&x) || !(cy..=cy + ch).contains(&y) {
-            continue;
+        text(&status, &fonts.tile_sub, SUB, 1.0, [TX, 122.0, 160.0, 20.0]);
+        if let Some(n) = s.notes.iter().find(|n| n.id == s.cur) {
+            let (bg, ink) = if n.pinned {
+                (ACCENT, 0x1E1B24)
+            } else {
+                (SURFACE, INK)
+            };
+            button(
+                [right - 58.0, 122.0, 22.0, 20.0],
+                "\u{E718}",
+                &fonts.icon_centered,
+                bg,
+                ink,
+            );
+            button(
+                [right - 32.0, 122.0, 22.0, 20.0],
+                "\u{E74D}",
+                &fonts.icon_centered,
+                SURFACE,
+                INK,
+            );
         }
-        let in_buttons = (cy + 7.0..=cy + 27.0).contains(&y);
 
-        if in_buttons && (cx + 8.0..=cx + 30.0).contains(&x) {
-            NOTES.with_borrow_mut(|notes| {
-                if let Some(note) = notes.iter_mut().find(|n| n.id == id) {
-                    note.pinned = !note.pinned;
-                }
-                sort(notes);
-                persist(notes);
-            });
+        let wide = utf16(&body);
+        let w = (right - 14.0 - TX).max(1.0);
+        s.layout = unsafe {
+            fonts
+                .dwrite
+                .CreateTextLayout(&wide, &fonts.label, w, 10_000.0)
+                .ok()
+        };
+        let Some(layout) = s.layout.clone() else {
             return;
+        };
+        unsafe {
+            let _ = layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+            let _ = layout.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
         }
+        let mut size = DWRITE_TEXT_METRICS::default();
+        unsafe {
+            let _ = layout.GetMetrics(&mut size);
+        }
+        let (cx, cy, ch) = s.caret_box(&body);
+        if s.follow {
+            s.scroll = s.scroll.min(cy).max(cy + ch - TH);
+        }
+        s.scroll = s
+            .scroll
+            .clamp(0.0, (size.height.max(cy + ch) - TH).max(0.0));
+        let top = TY - s.scroll;
 
-        if in_buttons && (cx + cw - 30.0..=cx + cw - 8.0).contains(&x) {
-            if EDITOR.get() != 0 && CURRENT.get() == id {
-                CURRENT.set(0);
-                unsafe {
-                    let _ = DestroyWindow(handle(EDITOR.get()));
+        unsafe {
+            let clip = D2D_RECT_F {
+                left: TX - 2.0,
+                top: TY,
+                right: TX + w + 2.0,
+                bottom: TY + TH,
+            };
+            target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+            let (a, b) = s.selection();
+            if a != b {
+                let mut boxes = [DWRITE_HIT_TEST_METRICS::default(); 64];
+                let mut count = 0;
+                let start = u16_at(&body, a);
+                let len = u16_at(&body, b) - start;
+                if layout
+                    .HitTestTextRange(start, len, TX, top, Some(&mut boxes), &mut count)
+                    .is_ok()
+                {
+                    for m in &boxes[..count as usize] {
+                        fill(
+                            [m.left, m.top, m.width.max(4.0), m.height],
+                            2.0,
+                            ACCENT,
+                            0.3,
+                        );
+                    }
                 }
             }
-            NOTES.with_borrow_mut(|notes| {
-                notes.retain(|n| n.id != id);
-                persist(notes);
-            });
-            scroll(false);
-            return;
+            if body.is_empty() {
+                text(
+                    "Start typing...",
+                    &fonts.label,
+                    SUB,
+                    0.7,
+                    [TX + 4.0, top, w, ch],
+                );
+            }
+            brush.SetColor(&rgba(INK, alpha));
+            let origin = Vector2 { X: TX, Y: top };
+            target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            if !s.searching && !s.hide_caret {
+                fill([TX + cx, top + cy + 2.0, 1.5, ch - 4.0], 0.75, ACCENT, 1.0);
+            }
+            target.PopAxisAlignedClip();
         }
-
-        open(id);
-        return;
-    }
-}
-
-pub fn scroll(down: bool) {
-    let last_page = listed().len().div_ceil(COLS).saturating_sub(1);
-    let next = if down {
-        PAGE.get() + 1
-    } else {
-        PAGE.get().saturating_sub(1)
-    };
-    PAGE.set(next.min(last_page));
+    });
 }

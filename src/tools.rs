@@ -264,6 +264,7 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
     if OPEN.get().is_some() {
         if x < 90.0 && (86.0..108.0).contains(&y) {
             timers::finish();
+            notes::finish();
             OPEN.set(None);
         } else {
             match OPEN.get() {
@@ -289,22 +290,33 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
             _ => {}
         }
         OPEN.set(Some(i));
+        if i == 2 {
+            notes::enter();
+        }
         if i == 0 {
             sysmon::sample();
         }
     }
 }
 
-// The calculator and the timer input accept typing
 pub fn typing() -> bool {
-    OPEN.get() == Some(4) || (OPEN.get() == Some(3) && timers::editing())
+    matches!(OPEN.get(), Some(2 | 4)) || (OPEN.get() == Some(3) && timers::editing())
 }
 
 pub fn key(c: char) -> bool {
     match OPEN.get() {
+        Some(2) => notes::key(c),
         Some(3) => timers::key(c),
         _ => calculator::key(c),
     }
+}
+
+pub fn notes_open() -> bool {
+    OPEN.get() == Some(2)
+}
+
+pub fn keydown(vk: u32) -> bool {
+    notes_open() && notes::keydown(vk)
 }
 
 pub fn show_timer() {
