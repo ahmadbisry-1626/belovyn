@@ -122,7 +122,7 @@ fn content(with_image: bool) -> Option<Content> {
     })
 }
 
-// one line, ending in "…" when it doesn't fit
+// one line, ending in "…" when it doesn't fit (cached by text, format, width, height)
 fn line(
     fonts: &Fonts,
     text: &str,
@@ -130,20 +130,42 @@ fn line(
     w: f32,
     h: f32,
 ) -> Option<IDWriteTextLayout> {
-    unsafe {
-        let layout = fonts
-            .dwrite
-            .CreateTextLayout(&utf16(text), format, w.max(1.0), h)
-            .ok()?;
-        let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
-        let sign = fonts.dwrite.CreateEllipsisTrimmingSign(format).ok()?;
-        let trimming = DWRITE_TRIMMING {
-            granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
-            ..Default::default()
-        };
-        let _ = layout.SetTrimming(&trimming, &sign);
-        Some(layout)
+    type LineKey = (String, usize, u32, u32);
+    thread_local! {
+        static LINES: RefCell<std::collections::HashMap<LineKey, IDWriteTextLayout>> =
+            RefCell::new(std::collections::HashMap::new());
     }
+    let w_clamped = w.max(1.0);
+    let key = (
+        text.to_string(),
+        format as *const _ as usize,
+        w_clamped.to_bits(),
+        h.to_bits(),
+    );
+    LINES.with_borrow_mut(|cache| {
+        if let Some(found) = cache.get(&key) {
+            return Some(found.clone());
+        }
+        let made = unsafe {
+            let layout = fonts
+                .dwrite
+                .CreateTextLayout(&utf16(text), format, w_clamped, h)
+                .ok()?;
+            let _ = layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+            let sign = fonts.dwrite.CreateEllipsisTrimmingSign(format).ok()?;
+            let trimming = DWRITE_TRIMMING {
+                granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                ..Default::default()
+            };
+            let _ = layout.SetTrimming(&trimming, &sign);
+            layout
+        };
+        if cache.len() > 24 {
+            cache.clear();
+        }
+        cache.insert(key, made.clone());
+        Some(made)
+    })
 }
 
 // width of the longer line

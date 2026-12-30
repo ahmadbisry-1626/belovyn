@@ -369,25 +369,40 @@ fn draw_thumb(
     max_h: f32,
     alpha: f32,
 ) {
-    let props = D2D1_BITMAP_PROPERTIES {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
-        dpiX: 96.0,
-        dpiY: 96.0,
-    };
+    thread_local! {
+        static THUMBS: RefCell<std::collections::HashMap<usize, ID2D1Bitmap>> =
+            RefCell::new(std::collections::HashMap::new());
+    }
 
     let (w, h) = thumb.size;
-    let size = D2D_SIZE_U {
-        width: w as u32,
-        height: h as u32,
-    };
+    let key = thumb.pixels.as_ptr() as usize;
 
-    unsafe {
-        let data = Some(thumb.pixels.as_ptr().cast());
+    THUMBS.with_borrow_mut(|cache| {
+        if !cache.contains_key(&key) {
+            let props = D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            };
+            let size = D2D_SIZE_U {
+                width: w as u32,
+                height: h as u32,
+            };
+            let data = Some(thumb.pixels.as_ptr().cast());
+            let Ok(bitmap) = (unsafe { target.CreateBitmap(size, data, w as u32 * 4, &props) })
+            else {
+                return;
+            };
+            if cache.len() > 64 {
+                cache.clear();
+            }
+            cache.insert(key, bitmap);
+        }
 
-        let Ok(bitmap) = target.CreateBitmap(size, data, w as u32 * 4, &props) else {
+        let Some(bitmap) = cache.get(&key) else {
             return;
         };
 
@@ -401,14 +416,16 @@ fn draw_thumb(
             bottom: y + (max_h + dh) / 2.0,
         };
 
-        target.DrawBitmap(
-            &bitmap,
-            Some(&area),
-            alpha,
-            D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-            None,
-        );
-    }
+        unsafe {
+            target.DrawBitmap(
+                bitmap,
+                Some(&area),
+                alpha,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                None,
+            );
+        }
+    });
 }
 
 pub fn capture() {

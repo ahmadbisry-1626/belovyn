@@ -197,28 +197,28 @@ pub fn wave_text(
     const SPREAD: f32 = 3.0; // wider = gentler slope between letters
     const UNSUNG: f32 = 0.55; // how faint the letters still to come are
 
-    let Ok(factory) =
-        (unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) })
-    else {
-        return;
-    };
-    // left aligned, whatever the format says
-    let layout = |part: &[u16]| unsafe {
-        let layout = factory
-            .CreateTextLayout(part, format, 4000.0, height)
-            .ok()?;
-        layout
-            .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)
-            .ok()?;
-        Some(layout)
-    };
-    let wide = utf16(line);
-    let Some(whole) = layout(&wide) else { return };
-    let mut size = DWRITE_TEXT_METRICS::default();
-    if unsafe { whole.GetMetrics(&mut size) }.is_err() {
-        return;
+    struct CachedWave {
+        line: String,
+        height: u32,
+        whole: IDWriteTextLayout,
+        total: f32,
+        join: bool,
+        letters: Vec<(f32, IDWriteTextLayout)>,
     }
-    let total = size.widthIncludingTrailingWhitespace;
+
+    thread_local! {
+        static DW_FACTORY: RefCell<Option<IDWriteFactory>> = const { RefCell::new(None) };
+        static WAVE_CACHE: RefCell<Option<CachedWave>> = const { RefCell::new(None) };
+    }
+
+    let factory = DW_FACTORY.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            *slot = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
+        }
+        slot.clone()
+    });
+    let Some(factory) = factory else { return };
+
     // without snapping to pixels, growing letters don't jitter
     let draw = |piece: &IDWriteTextLayout, left: f32, lift: f32| unsafe {
         let origin = Vector2 {
@@ -228,80 +228,126 @@ pub fn wave_text(
         target.DrawTextLayout(origin, piece, brush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     };
 
-    // Arabic, Hindi, Thai and friends join their letters, so they stay whole
-    if !line.chars().all(|c| c < '\u{590}' || c >= '\u{2E80}') {
-        draw(&whole, if centered { x - total / 2.0 } else { x }, 0.0);
-        return;
-    }
-
-    // where a letter starts in the normal, resting line
-    let start_of = |at: usize| {
-        let (mut px, mut py) = (0.0, 0.0);
-        let mut hit = DWRITE_HIT_TEST_METRICS::default();
-        unsafe {
-            let _ = whole.HitTestTextPosition(at as u32, false, &mut px, &mut py, &mut hit);
-        }
-        px
-    };
-
-    // the crest starts just before the first letter and leaves after the last
-    let count = line.chars().count() as f32;
-    let head = sung * (count + SPREAD * 4.0) - SPREAD * 2.0;
-
-    // (range, normal width, how close to the crest) of every letter
-    let mut letters = Vec::new();
-    let mut at = 0;
-    for (i, c) in line.chars().enumerate() {
-        let end = at + c.len_utf16();
-        let next = if end == wide.len() {
-            total
-        } else {
-            start_of(end)
-        };
-        let near = (-((i as f32 - head) / SPREAD).powi(2)).exp();
-        letters.push((at..end, next - start_of(at), near));
-        at = end;
-    }
-
-    // neighbours make room, so big letters never overlap
-    let grown: f32 = letters
-        .iter()
-        .map(|(_, width, near)| width * (1.0 + SWELL * energy * near))
-        .sum();
-    let mut left = if centered { x - grown / 2.0 } else { x };
-    let baseline = top + height * 0.65;
-
-    for (i, (range, width, near)) in letters.into_iter().enumerate() {
-        let scale = 1.0 + SWELL * energy * near;
-        let middle = left + width * scale / 2.0;
-        left += width * scale;
-        let Some(piece) = layout(&wide[range]) else {
-            continue;
-        };
-        let lit = (head - i as f32 + 0.5).clamp(0.0, 1.0);
-        let start = middle - width / 2.0;
-        unsafe {
-            // scale the letter around its own feet
-            target.SetTransform(&Matrix3x2 {
-                M11: scale,
-                M12: 0.0,
-                M21: 0.0,
-                M22: scale,
-                M31: middle * (1.0 - scale),
-                M32: baseline * (1.0 - scale),
-            });
-            // soft glow around the letters on the crest
-            let glow = near * energy * 0.07;
-            if glow > 0.02 {
-                brush.SetOpacity(glow);
-                for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
-                    draw(&piece, start + dx, dy);
+    let h_bits = height.to_bits();
+    WAVE_CACHE.with_borrow_mut(|slot| {
+        let hit = slot
+            .as_ref()
+            .is_some_and(|c| c.line == line && c.height == h_bits);
+        if !hit {
+            let layout = |part: &[u16]| unsafe {
+                let layout = factory
+                    .CreateTextLayout(part, format, 4000.0, height)
+                    .ok()?;
+                layout
+                    .SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING)
+                    .ok()?;
+                Some(layout)
+            };
+            let wide = utf16(line);
+            let Some(whole) = layout(&wide) else {
+                *slot = None;
+                return;
+            };
+            let mut size = DWRITE_TEXT_METRICS::default();
+            if unsafe { whole.GetMetrics(&mut size) }.is_err() {
+                *slot = None;
+                return;
+            }
+            let total = size.widthIncludingTrailingWhitespace;
+            // Arabic, Hindi, Thai and friends join their letters, so they stay whole
+            let join = !line.chars().all(|c| c < '\u{590}' || c >= '\u{2E80}');
+            let mut letters = Vec::new();
+            if !join {
+                let start_of = |at: usize| {
+                    let (mut px, mut py) = (0.0, 0.0);
+                    let mut hit = DWRITE_HIT_TEST_METRICS::default();
+                    unsafe {
+                        let _ =
+                            whole.HitTestTextPosition(at as u32, false, &mut px, &mut py, &mut hit);
+                    }
+                    px
+                };
+                let mut at = 0;
+                for c in line.chars() {
+                    let end = at + c.len_utf16();
+                    let next = if end == wide.len() {
+                        total
+                    } else {
+                        start_of(end)
+                    };
+                    if let Some(piece) = layout(&wide[at..end]) {
+                        letters.push((next - start_of(at), piece));
+                    }
+                    at = end;
                 }
             }
-            brush.SetOpacity(UNSUNG + (1.0 - UNSUNG) * lit);
+            *slot = Some(CachedWave {
+                line: line.to_string(),
+                height: h_bits,
+                whole,
+                total,
+                join,
+                letters,
+            });
         }
-        draw(&piece, start, 0.0);
-    }
+
+        let Some(cached) = slot.as_ref() else { return };
+        if cached.join {
+            draw(
+                &cached.whole,
+                if centered { x - cached.total / 2.0 } else { x },
+                0.0,
+            );
+            return;
+        }
+
+        // the crest starts just before the first letter and leaves after the last
+        let count = cached.letters.len() as f32;
+        let head = sung * (count + SPREAD * 4.0) - SPREAD * 2.0;
+
+        // neighbours make room, so big letters never overlap
+        let grown: f32 = cached
+            .letters
+            .iter()
+            .enumerate()
+            .map(|(i, (width, _))| {
+                let near = (-((i as f32 - head) / SPREAD).powi(2)).exp();
+                width * (1.0 + SWELL * energy * near)
+            })
+            .sum();
+        let mut left = if centered { x - grown / 2.0 } else { x };
+        let baseline = top + height * 0.65;
+
+        for (i, (width, piece)) in cached.letters.iter().enumerate() {
+            let near = (-((i as f32 - head) / SPREAD).powi(2)).exp();
+            let scale = 1.0 + SWELL * energy * near;
+            let middle = left + width * scale / 2.0;
+            left += width * scale;
+            let lit = (head - i as f32 + 0.5).clamp(0.0, 1.0);
+            let start = middle - width / 2.0;
+            unsafe {
+                // scale the letter around its own feet
+                target.SetTransform(&Matrix3x2 {
+                    M11: scale,
+                    M12: 0.0,
+                    M21: 0.0,
+                    M22: scale,
+                    M31: middle * (1.0 - scale),
+                    M32: baseline * (1.0 - scale),
+                });
+                // soft glow around the letters on the crest
+                let glow = near * energy * 0.07;
+                if glow > 0.02 {
+                    brush.SetOpacity(glow);
+                    for (dx, dy) in [(-1.2, 0.0), (1.2, 0.0), (0.0, -1.2), (0.0, 1.2)] {
+                        draw(piece, start + dx, dy);
+                    }
+                }
+                brush.SetOpacity(UNSUNG + (1.0 - UNSUNG) * lit);
+            }
+            draw(piece, start, 0.0);
+        }
+    });
     unsafe {
         brush.SetOpacity(1.0);
         target.SetTransform(&Matrix3x2::identity());

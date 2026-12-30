@@ -269,10 +269,17 @@ fn shut(mood: Mood) -> f32 {
 
 // Where the cursor is, as seen from the face
 fn watch(hwnd: HWND) {
+    thread_local! {
+        static LAST_CURSOR: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    }
     let mut cursor = POINT::default();
     if unsafe { GetCursorPos(&mut cursor) }.is_err() {
         return;
     }
+    if LAST_CURSOR.get() == Some((cursor.x, cursor.y)) {
+        return;
+    }
+    LAST_CURSOR.set(Some((cursor.x, cursor.y)));
     let screen = system::screen_rect();
     let scale = unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0;
     let top = screen.top as f32 + prefs::read(|p| p.top_offset) as f32 * scale;
