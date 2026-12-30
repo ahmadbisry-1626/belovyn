@@ -223,6 +223,10 @@ pub fn notes_open() -> bool {
     OPEN.get() == Some(2)
 }
 
+pub fn clipboard_open() -> bool {
+    OPEN.get() == Some(1)
+}
+
 pub fn keydown(vk: u32) -> bool {
     notes_open() && notes::keydown(vk)
 }

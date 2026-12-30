@@ -158,7 +158,12 @@ impl App {
     fn fit(&mut self, hwnd: HWND) {
         let notes = self.tab == 0 && tools::notes_open();
         let wide = if matches!(self.tab, 3..=5) { 1.0 } else { 0.0 };
-        let tall = if notes || self.tab == 2 { 1.0 } else { 0.0 };
+        let clip = self.tab == 0 && tools::clipboard_open();
+        let tall = if notes || clip || self.tab == 2 {
+            1.0
+        } else {
+            0.0
+        };
         if self.wide.to != wide {
             self.wide.go(wide);
             animate(hwnd);
