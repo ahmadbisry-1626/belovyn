@@ -19,6 +19,8 @@ mod notif_page;
 mod notifs;
 mod pen;
 mod prefs;
+mod screen_page;
+mod screentime;
 mod settings;
 mod shelf;
 mod sysmon;
@@ -149,7 +151,7 @@ impl App {
         timers::finish();
         notes::finish();
         self.tab = tab;
-        self.pill.go(tab as f32);
+        self.pill.go(ui::slot(tab) as f32);
         notif_page::settle();
         self.fit(hwnd);
         animate(hwnd);
@@ -157,9 +159,9 @@ impl App {
     }
     fn fit(&mut self, hwnd: HWND) {
         let notes = self.tab == 0 && tools::notes_open();
-        let wide = if matches!(self.tab, 3..=5) { 1.0 } else { 0.0 };
+        let wide = if matches!(self.tab, 3..=6) { 1.0 } else { 0.0 };
         let clip = self.tab == 0 && tools::clipboard_open();
-        let tall = if notes || clip || self.tab == 2 {
+        let tall = if notes || clip || matches!(self.tab, 2 | 6) {
             1.0
         } else {
             0.0
@@ -362,6 +364,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_MOUSELEAVE => with_app(|app| {
+            // a drag and drop can fire a fake leave while the cursor is still on the island
+            let mut cursor = POINT::default();
+            unsafe {
+                let _ = GetCursorPos(&mut cursor);
+            }
+            if unsafe { WindowFromPoint(cursor) } == hwnd {
+                return;
+            }
             system::stop_hover(hwnd);
             app.set_hover(hwnd, None);
             if !app.typing(hwnd) {
@@ -464,6 +474,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     app.render(hwnd);
                     handled = true;
+                } else if app.tab == 6 && app.open.value >= 0.9 {
+                    screen_page::click(x, y);
+                    app.render(hwnd);
+                    handled = true;
                 } else if app.tab == 5 && app.open.value >= 0.9 {
                     weather::click(lp, app.canvas.scale(), app.width());
                     if weather::editing() {
@@ -496,10 +510,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     eyes::drag(false);
                     app.set_open(hwnd, 0.0);
                 }
-                _ => {
-                    eyes::gulp();
-                    track_leave(hwnd); // dropped: stay open until the cursor leaves
-                }
+                _ => eyes::gulp(), // dropped: the next mouse move starts leave tracking
             }
             animate(hwnd);
             app.render(hwnd);
@@ -513,7 +524,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         // song changed, or the next lyric line is due
-        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER => with_app(|app| app.render(hwnd)),
+        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER | screen_page::WM_ICONS => {
+            with_app(|app| app.render(hwnd))
+        }
         notifs::WM_NOTIF => with_app(|app| {
             app.render(hwnd);
             if app.tab == 2 && app.open.value > 0.0 && notif_page::animating() {
@@ -533,6 +546,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     2 => notif_page::scroll(down),
                     3 => shelf::scroll(down),
                     4 => calendar::scroll(down),
+                    6 => screen_page::scroll(down),
                     _ => return,
                 }
                 app.render(hwnd);
@@ -555,6 +569,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             app.render(hwnd);
         }),
+        WM_TIMER if wp.0 == screentime::TIMER => {
+            screentime::sample();
+            with_app(|app| {
+                if app.tab == 6 && app.open.value > 0.0 {
+                    app.render(hwnd);
+                }
+            });
+        }
         WM_TIMER if wp.0 == TICK => with_app(|app| {
             // Media redraws every second for the progress bar and volume keys
             if app.tab == 1
@@ -638,6 +660,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 fn shutdown() {
+    screentime::save();
     banners::restore_all();
 }
 
@@ -699,6 +722,8 @@ fn main() -> Result<()> {
             windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_close), true);
         banners::apply();
         notifs::start(hwnd);
+        screentime::start(hwnd);
+        screen_page::start(hwnd);
 
         settings::start(hwnd);
         system::watch_fullscreen(hwnd);

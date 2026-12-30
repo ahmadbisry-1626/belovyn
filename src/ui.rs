@@ -12,13 +12,14 @@ use windows::{
 static FREDOKA: &[u8] = include_bytes!("../assets/Baloo2.ttf");
 
 // label, icon glyph from Segoe MDL2 Assets
-const TABS: [(&str, &str); 6] = [
+const TABS: [(&str, &str); 7] = [
     ("Tools", "\u{E90F}"),
     ("Media", "\u{E8D6}"),
     ("Alerts", "\u{EA8F}"),
     ("Shelf", "\u{E81E}"),
     ("Calendar", "\u{E787}"),
     ("Weather", "\u{E706}"),
+    ("Time", "\u{E823}"),
 ];
 
 const PAD: f32 = 16.0;
@@ -51,7 +52,7 @@ pub struct Fonts {
     pub tile_sub: IDWriteTextFormat,
     pub hero: IDWriteTextFormat,
     pub mini_label: IDWriteTextFormat,
-    widths: [f32; 6],
+    widths: [f32; 7],
 }
 
 pub fn utf16(s: &str) -> Vec<u16> {
@@ -117,7 +118,7 @@ impl Fonts {
             let mini_label = format(w!("Baloo 2"), true, DWRITE_FONT_WEIGHT_MEDIUM, 9.5)?;
             mini_label.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
 
-            let mut widths = [0.0; 6];
+            let mut widths = [0.0; 7];
             for (width, (label, _)) in widths.iter_mut().zip(TABS) {
                 let layout = factory.CreateTextLayout(&utf16(label), &tab, 200.0, 26.0)?;
                 let mut metrics = DWRITE_TEXT_METRICS::default();
@@ -175,6 +176,12 @@ pub fn rounded(left: f32, top: f32, width: f32, height: f32, radius: f32) -> D2D
 const SLOT: f32 = 38.0; // an icon-only tab
 const EXTRA: f32 = 56.0; // room the active tab gets for its label
 const DOCK: f32 = SLOT * TABS.len() as f32 + EXTRA;
+// What the navbar shows, left to right (numbers are positions in TABS)
+const ORDER: [usize; 7] = [0, 1, 2, 3, 6, 4, 5];
+
+pub fn slot(tab: usize) -> usize {
+    ORDER.iter().position(|&t| t == tab).unwrap_or(0)
+}
 
 // 1 = fully active, 0 = icon only. Always adds up to 1, so the dock never resizes
 fn weight(i: usize, pill: f32) -> f32 {
@@ -196,10 +203,12 @@ pub fn tab_at(x: f32, y: f32, panel_width: f32, pill: f32) -> Option<usize> {
     if !(PILL_TOP..PILL_TOP + PILL_H).contains(&y) {
         return None;
     }
-    (0..TABS.len()).find(|&i| {
-        let (left, w) = tab_span(i, panel_width, pill);
-        (left..left + w).contains(&x)
-    })
+    (0..ORDER.len())
+        .find(|&i| {
+            let (left, w) = tab_span(i, panel_width, pill);
+            (left..left + w).contains(&x)
+        })
+        .map(|i| ORDER[i])
 }
 
 pub fn ms_to_next_minute() -> u32 {
@@ -289,9 +298,10 @@ pub fn panel(
         0.96,
     );
 
-    for (i, (label, icon)) in TABS.iter().enumerate() {
-        let open = weight(i, view.pill);
-        let (left, tab_w) = tab_span(i, width, view.pill);
+    for (place, &i) in ORDER.iter().enumerate() {
+        let (label, icon) = TABS[i];
+        let open = weight(place, view.pill);
+        let (left, tab_w) = tab_span(place, width, view.pill);
         let color = if open > 0.5 {
             0x1E1B24
         } else if view.hover == Some(i) {
@@ -351,6 +361,8 @@ pub fn panel(
         crate::calendar::draw(target, brush, fonts, width, alpha);
     } else if view.tab == 5 {
         crate::weather::draw(target, brush, fonts, width, alpha);
+    } else if view.tab == 6 {
+        crate::screen_page::draw(target, brush, fonts, width, alpha);
     } else {
         let body = format!("{} is coming soon", TABS[view.tab].0);
         text(

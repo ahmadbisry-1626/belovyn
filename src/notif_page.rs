@@ -109,7 +109,8 @@ fn sync(m: &mut Motion, items: &[Item], shown: &[(usize, usize)], animate: bool)
     if !animate {
         // Snap in place without wiping/re-cloning every card during panel open/close
         m.cards.retain(|c| c.gone.is_none());
-        m.cards.retain(|c| shown.iter().any(|&(i, _)| items[i].id == c.item.id));
+        m.cards
+            .retain(|c| shown.iter().any(|&(i, _)| items[i].id == c.item.id));
         for (row, &(index, count)) in shown.iter().enumerate() {
             let (to, item) = (row as f32, &items[index]);
             if let Some(c) = m.cards.iter_mut().find(|c| c.item.id == item.id) {
@@ -295,7 +296,7 @@ fn age(time: i64) -> String {
 }
 
 // Single line with "…", cached so hovering never lays text out again
-fn layout(
+pub(crate) fn layout(
     fonts: &Fonts,
     s: &str,
     format: &IDWriteTextFormat,
@@ -407,7 +408,10 @@ pub fn draw(
         unsafe {
             brush.SetColor(&rgba(INK, alpha));
             target.DrawTextLayout(
-                Vector2 { X: PAD + 2.0, Y: HEAD },
+                Vector2 {
+                    X: PAD + 2.0,
+                    Y: HEAD,
+                },
                 title,
                 brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,

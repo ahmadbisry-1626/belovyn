@@ -51,10 +51,10 @@ const ACCENT: u32 = 0xd8bbff;
 const PINK: u32 = 0xffb3d9;
 const RED: u32 = 0xff8a94;
 
-struct Icon {
-    width: u32,
-    height: u32,
-    pixels: Vec<u8>, // premultiplied BGRA
+pub(crate) struct Icon {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) pixels: Vec<u8>, // premultiplied BGRA
 }
 
 struct Item {
@@ -186,7 +186,7 @@ pub fn animating() -> bool {
 }
 
 // The same icon or thumbnail Explorer shows
-fn load_icon(path: &str) -> Result<Icon> {
+pub(crate) fn load_icon(path: &str) -> Result<Icon> {
     let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
     unsafe {
         let factory: IShellItemImageFactory =
@@ -266,12 +266,8 @@ fn load_visible() {
             }
             if hwnd != 0 {
                 unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(hwnd as *mut _)),
-                        WM_SHELF,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+                    let _ =
+                        PostMessageW(Some(HWND(hwnd as *mut _)), WM_SHELF, WPARAM(0), LPARAM(0));
                 }
             }
         }
@@ -279,12 +275,7 @@ fn load_visible() {
     });
 }
 
-fn draw_icon(
-    target: &ID2D1RenderTarget,
-    item: &mut Item,
-    (cx, cy): (f32, f32),
-    alpha: f32,
-) {
+fn draw_icon(target: &ID2D1RenderTarget, item: &mut Item, (cx, cy): (f32, f32), alpha: f32) {
     let Some(Some(icon)) = &item.icon else {
         return;
     };
