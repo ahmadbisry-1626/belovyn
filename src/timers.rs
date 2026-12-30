@@ -239,12 +239,23 @@ fn ends_at() -> String {
     }
 }
 
-// Milliseconds until a running clock shows a new digit
+// Milliseconds until either a visible digit changes or a single dial bar drops
 pub fn next_tick() -> Option<u32> {
-    let down = COUNTDOWN
-        .get()
-        .running()
-        .then(|| remaining().subsec_millis() + 1);
+    let down = COUNTDOWN.get().running().then(|| {
+        let rem = remaining();
+        let digit_ms = rem.subsec_millis() + 1;
+        let total_ms = LENGTH.get().as_secs_f64() * 1000.0;
+        let rem_ms = rem.as_secs_f64() * 1000.0;
+        let bar_ms = if total_ms > 0.0 && rem_ms > 0.0 {
+            let step_ms = total_ms / 60.0;
+            let lit = (rem_ms / step_ms).ceil();
+            let drop_at = (lit - 1.0).max(0.0) * step_ms;
+            ((rem_ms - drop_at).ceil() as u32).max(16)
+        } else {
+            digit_ms
+        };
+        digit_ms.min(bar_ms)
+    });
     let watch = STOPWATCH.get();
     let up = watch
         .running()
@@ -491,18 +502,21 @@ pub fn draw(
     fill([right - 160.0, 88.0, 160.0, 20.0], 10.0, CHIP, 1.0);
 
     // dial: 60 ticks that drain (timer) or sweep (stopwatch)
+    let rem = remaining();
     let secs = if stopwatch {
         watch.elapsed().as_secs()
     } else {
-        countdown_secs()
+        rem.as_millis().div_ceil(1000) as u64
     };
     let lit = if stopwatch {
         if used { secs % 60 + 1 } else { 0 }
     } else {
-        (remaining().as_secs_f32() / LENGTH.get().as_secs_f32() * 60.0).ceil() as u64
+        (rem.as_secs_f64() / LENGTH.get().as_secs_f64() * 60.0).ceil() as u64
     };
+    let mut was_lit = None;
     for i in 0..60u64 {
         let (sin, cos) = (i as f32 / 60.0 * TAU).sin_cos();
+        let is_lit = i < lit || done;
         let head = clock.running() && i + 1 == lit;
         let inner = if head { 50.0 } else { 55.0 };
         let point = |r: f32| Vector2 {
@@ -510,10 +524,13 @@ pub fn draw(
             Y: CY - r * cos,
         };
         unsafe {
-            if i < lit || done {
-                brush.SetColor(&rgba(tint, alpha));
-            } else {
-                brush.SetColor(&rgba(0xFFFFFF, 0.1 * alpha));
+            if was_lit != Some(is_lit) {
+                if is_lit {
+                    brush.SetColor(&rgba(tint, alpha));
+                } else {
+                    brush.SetColor(&rgba(0xFFFFFF, 0.1 * alpha));
+                }
+                was_lit = Some(is_lit);
             }
             target.DrawLine(
                 point(inner),
@@ -580,11 +597,8 @@ pub fn draw(
             }
             continue;
         }
-        let [x, y, w, h] = if b.enabled {
-            fx::zone(b.rect).rect
-        } else {
-            b.rect
-        };
+        let hot = b.enabled.then(|| fx::zone(b.rect));
+        let [x, y, w, h] = hot.as_ref().map_or(b.rect, |h| h.rect);
         let (bg, a, ink) = match b.look {
             _ if !b.enabled => (0xFFFFFF, 0.025, 0x5E586B),
             Look::Tab => (CHIP, 0.0, MUTED),
@@ -594,8 +608,8 @@ pub fn draw(
         };
         let radius = if h < 24.0 { h / 2.0 } else { 12.0 };
         fill([x, y, w, h], radius, bg, a);
-        if b.enabled {
-            fx::zone(b.rect).glow(target, brush, radius, alpha);
+        if let Some(hot) = hot {
+            hot.glow(target, brush, radius, alpha);
         }
         let (mid, center) = (x + w / 2.0, y + h / 2.0);
         if b.icon.is_empty() {
