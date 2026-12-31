@@ -9,7 +9,6 @@ use std::{
     collections::HashMap,
     f32::consts::PI,
     fs,
-    hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
     rc::Rc,
     time::Instant,
@@ -137,6 +136,7 @@ struct State {
     caret: usize, // byte offsets
     anchor: usize,
     alerting: Vec<(u64, &'static str)>,
+    dir_ready: bool,
 }
 
 thread_local! {
@@ -244,12 +244,16 @@ fn parse(input: &str) -> (String, i64) {
 }
 
 // the label on the right and its color
-fn due_label(due: i64, done: bool) -> (String, u32) {
+fn due_label(
+    due: i64,
+    done: bool,
+    (today, minute_now): (i64, i64),
+    hour12: bool,
+) -> (String, u32) {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ];
-    let (today, minute_now) = now();
     let (day, minute) = (due.div_euclid(1440), due.rem_euclid(1440));
     let mut label = match day - today {
         0 => "Today".to_string(),
@@ -282,7 +286,7 @@ fn due_label(due: i64, done: bool) -> (String, u32) {
     };
     if minute != ANY_TIME {
         let (h, m) = (minute / 60, minute % 60);
-        if crate::prefs::read(|p| p.hour12) {
+        if hour12 {
             let half = if h < 12 { "AM" } else { "PM" };
             label.push_str(&format!(" {}:{m:02} {half}", (h + 11) % 12 + 1));
         } else {
@@ -423,19 +427,23 @@ impl State {
             sprites: HashMap::new(),
             frame: None,
             alerting: Vec::new(),
+            dir_ready: false,
         }
     }
 
     // write aside then swap, so a crash can't leave half a file
-    fn save(&self) {
+    fn save(&mut self) {
         let Some(path) = file() else { return };
         let text: String = self
             .tasks
             .iter()
             .map(|t| format!("{}\t{}\t{}\n", u8::from(t.done), t.due, t.text))
             .collect();
-        if let Some(folder) = path.parent() {
-            let _ = fs::create_dir_all(folder);
+        if !self.dir_ready {
+            if let Some(folder) = path.parent() {
+                let _ = fs::create_dir_all(folder);
+            }
+            self.dir_ready = true;
         }
         let temp = path.with_extension("tmp");
         if fs::write(&temp, text).is_ok() {
@@ -626,8 +634,8 @@ impl State {
         self.anchor = self.caret;
     }
 
-    // moves everything one frame closer to where it belongs
-    fn animate(&mut self) {
+    // moves everything one frame closer to where it belongs; returns (total_lines, done_count)
+    fn animate(&mut self) -> (usize, usize) {
         let dt = self
             .frame
             .replace(Instant::now())
@@ -650,6 +658,7 @@ impl State {
         };
 
         let lines = self.lines();
+        let total = lines.len();
         for sprite in self.sprites.values_mut() {
             sprite.leaving = true;
         }
@@ -674,7 +683,7 @@ impl State {
         }
         self.sprites.retain(|_, s| !s.leaving || s.show > 0.0);
 
-        self.scroll = self.scroll.min(lines.len().saturating_sub(SHOWN));
+        self.scroll = self.scroll.min(total.saturating_sub(SHOWN));
         ease(&mut self.shown_scroll, ROW * self.scroll as f32);
         let done = self.tasks.iter().filter(|t| t.done).count();
         ease(&mut self.bar, done as f32 / self.tasks.len().max(1) as f32);
@@ -685,6 +694,7 @@ impl State {
                     .is_some_and(|at| at.elapsed().as_secs_f32() < LINGER)
         });
         BUSY.set(busy.get() || waiting);
+        (total, done)
     }
 }
 
@@ -748,11 +758,13 @@ enum Style {
 
 // one line ending in "…", laid out once and reused every frame
 fn layout(fonts: &Fonts, text: &str, w: f32, style: Style) -> Option<IDWriteTextLayout> {
-    type Key = (u64, u32, Style);
-    thread_local!(static CACHE: RefCell<HashMap<Key, IDWriteTextLayout>> = RefCell::default());
-    let mut hasher = DefaultHasher::new();
-    text.hash(&mut hasher);
-    let key = (hasher.finish(), w.to_bits(), style);
+    type Key = (String, u32, Style);
+    thread_local! {
+        static CACHE: RefCell<HashMap<Key, IDWriteTextLayout>> = RefCell::default();
+        static SIGNS: RefCell<(Option<IDWriteInlineObject>, Option<IDWriteInlineObject>)> =
+            const { RefCell::new((None, None)) };
+    }
+    let key = (text.to_string(), w.to_bits(), style);
     CACHE.with_borrow_mut(|cache| {
         if let Some(found) = cache.get(&key) {
             return Some(found.clone());
@@ -763,9 +775,19 @@ fn layout(fonts: &Fonts, text: &str, w: f32, style: Style) -> Option<IDWriteText
         } else {
             &fonts.label
         };
+        let sign = SIGNS.with_borrow_mut(|(date_sign, label_sign)| {
+            let slot = if style == Style::Due {
+                date_sign
+            } else {
+                label_sign
+            };
+            if slot.is_none() {
+                *slot = unsafe { fonts.dwrite.CreateEllipsisTrimmingSign(format) }.ok();
+            }
+            slot.clone()
+        })?;
         let made = unsafe {
             let layout = fonts.dwrite.CreateTextLayout(&wide, format, w, ROW).ok()?;
-            let sign = fonts.dwrite.CreateEllipsisTrimmingSign(format).ok()?;
             let trimming = DWRITE_TRIMMING {
                 granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER,
                 ..Default::default()
@@ -800,16 +822,19 @@ fn input_text(
     [x, y, w, h]: [f32; 4],
     alpha: f32,
 ) {
-    let measure = |end: usize| {
-        let mut m = DWRITE_TEXT_METRICS::default();
-        if let Some(l) = layout(fonts, &text[..end], 4000.0, Style::Text) {
-            unsafe {
-                let _ = l.GetMetrics(&mut m);
-            }
-        }
-        m.widthIncludingTrailingWhitespace
+    let Some(l) = layout(fonts, text, 4000.0, Style::Text) else {
+        return;
     };
-    let cx = measure(caret);
+    let x_at = |byte: usize| {
+        let pos = text[..byte].encode_utf16().count() as u32;
+        let (mut px, mut py) = (0.0, 0.0);
+        let mut m = DWRITE_HIT_TEST_METRICS::default();
+        unsafe {
+            let _ = l.HitTestTextPosition(pos, false, &mut px, &mut py, &mut m);
+        }
+        px
+    };
+    let cx = x_at(caret);
     // long text slides left so the cursor stays visible
     let left = x - (cx - (w - 2.0)).max(0.0);
     unsafe {
@@ -821,19 +846,17 @@ fn input_text(
         };
         target.PushAxisAlignedClip(&area, D2D1_ANTIALIAS_MODE_ALIASED);
         if caret != anchor {
-            let (from, to) = (measure(caret.min(anchor)), measure(caret.max(anchor)));
+            let (from, to) = (x_at(caret.min(anchor)), x_at(caret.max(anchor)));
             brush.SetColor(&rgba(ACCENT, 0.3 * alpha));
             let mark = rounded(left + from, y + h / 2.0 - 9.0, to - from, 18.0, 2.0);
             target.FillRoundedRectangle(&mark, brush);
         }
-        if let Some(l) = layout(fonts, text, 4000.0, Style::Text) {
-            brush.SetColor(&rgba(INK, alpha));
-            let origin = Vector2 {
-                X: left,
-                Y: y + (h - ROW) / 2.0,
-            };
-            target.DrawTextLayout(origin, &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
-        }
+        brush.SetColor(&rgba(INK, alpha));
+        let origin = Vector2 {
+            X: left,
+            Y: y + (h - ROW) / 2.0,
+        };
+        target.DrawTextLayout(origin, &l, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
         if !HIDE.get() {
             brush.SetColor(&rgba(ACCENT, alpha));
             let bar = rounded(left + cx, y + h / 2.0 - 8.0, 1.5, 16.0, 0.75);
@@ -889,9 +912,12 @@ pub fn draw(
     };
     let (mx, my) = fx::mouse_pos();
     let right = width - PAD;
+    let (today, minute_now) = now();
+    let now_mins = today * 1440 + minute_now;
+    let hour12 = crate::prefs::read(|p| p.hour12);
 
     STATE.with_borrow_mut(|s| {
-        s.animate();
+        let (total, done_count) = s.animate();
 
         // ---- input ----
         let input = input_rect(width);
@@ -936,6 +962,7 @@ pub fn draw(
             // new rows come in from the left, removed ones leave to the right
             let dx = (1.0 - a) * if sprite.leaving { 36.0 } else { -18.0 };
             let live = !sprite.leaving;
+            let settled = live && dx.abs() < 0.5;
             let row = [PAD + dx, top, right - PAD, ROW];
             match &sprite.item {
                 Item::Empty(all_done) => {
@@ -971,7 +998,7 @@ pub fn draw(
                             let [x, _, w, h] = chip_rect(i, width);
                             let rect = [x + dx, top + 116.0, w, h];
                             fill(rect, 14.0, SURFACE, a);
-                            if live {
+                            if settled {
                                 fx::zone(rect).glow(target, brush, 14.0, alpha);
                             }
                             let color = if inside(rect, mx, my) { INK } else { MUTED };
@@ -980,7 +1007,7 @@ pub fn draw(
                     }
                 }
                 Item::Header(count) => {
-                    if live {
+                    if settled {
                         fx::zone(row).glow(target, brush, 12.0, alpha);
                     }
                     let chevron = if s.show_done { "\u{E70D}" } else { "\u{E76C}" };
@@ -1003,7 +1030,7 @@ pub fn draw(
                 } => {
                     let editing = s.focus == Focus::Task(*id);
                     let over = live && my >= LIST_TOP && my < bottom && inside(row, mx, my);
-                    if live {
+                    if settled {
                         fx::zone(row);
                     }
                     if over || editing {
@@ -1020,13 +1047,13 @@ pub fn draw(
                         20.0 + grow * 2.0,
                     ];
                     let ticking = live && inside(check_rect(top), mx, my);
-                    if live {
+                    if settled {
                         fx::zone(check_rect(top));
                     }
                     if ticking {
                         fill(check, 7.0, ACCENT, 0.22 * a);
                     }
-                    let late = !*done && *due != 0 && *due <= minutes();
+                    let late = !*done && *due != 0 && *due <= now_mins;
                     let ring = if ticking {
                         ACCENT
                     } else if late {
@@ -1073,10 +1100,10 @@ pub fn draw(
 
                     if *due != 0 && !editing {
                         let [x, y, w, h] = due_rect(top, width);
-                        let (label, color) = due_label(*due, *done);
+                        let (label, color) = due_label(*due, *done, (today, minute_now), hour12);
                         // hover the date to remove it
                         let remove = live && inside([x, y, w, h], mx, my);
-                        if live {
+                        if settled {
                             fx::zone([x, y, w, h]);
                         }
                         let (label, color) = if remove {
@@ -1098,7 +1125,6 @@ pub fn draw(
         unsafe { target.PopAxisAlignedClip() };
 
         // scrollbar
-        let total = s.lines().len();
         if total > SHOWN {
             let track = ROW * SHOWN as f32;
             let thumb = track * SHOWN as f32 / total as f32;
@@ -1128,8 +1154,7 @@ pub fn draw(
                     1.0,
                 );
             }
-            let done = s.tasks.iter().filter(|t| t.done).count();
-            let count = format!("{done} of {}", s.tasks.len());
+            let count = format!("{done_count} of {}", s.tasks.len());
             centered(
                 &count,
                 &fonts.mini_label,

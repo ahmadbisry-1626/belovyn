@@ -1,8 +1,11 @@
 use crate::{calendar::to_days, media};
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    sync::{Mutex, MutexGuard},
+    path::{Path, PathBuf},
+    sync::{
+        Mutex, MutexGuard,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::Instant,
 };
 use windows::{
@@ -40,6 +43,23 @@ struct Log {
 static LOG: Mutex<Option<Log>> = Mutex::new(None);
 
 static PATHS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new()); // app -> exe
+static DIR_READY: AtomicBool = AtomicBool::new(false);
+static REVISION: AtomicU64 = AtomicU64::new(0);
+
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
+fn ensure_dir(path: &Path) {
+    if DIR_READY.load(Ordering::Relaxed) {
+        return;
+    }
+    if let Some(folder) = path.parent() {
+        if std::fs::create_dir_all(folder).is_ok() {
+            DIR_READY.store(true, Ordering::Relaxed);
+        }
+    }
+}
 
 fn paths() -> MutexGuard<'static, BTreeMap<String, String>> {
     PATHS.lock().unwrap_or_else(|e| e.into_inner())
@@ -51,16 +71,19 @@ pub fn path_of(app: &str) -> Option<String> {
 
 // Written only when a new app shows up or one moves
 fn remember(app: &str, exe: &str) {
-    let mut known = paths();
-    if known.get(app).is_some_and(|old| old == exe) {
-        return;
-    }
-    known.insert(app.to_string(), exe.to_string());
-    let text: String = known.iter().map(|(a, p)| format!("{a}\t{p}\n")).collect();
-    if let Some(path) = file() {
-        if let Some(folder) = path.parent() {
-            let _ = std::fs::create_dir_all(folder);
+    let text = {
+        let mut known = paths();
+        if known.get(app).is_some_and(|old| old == exe) {
+            return;
         }
+        known.insert(app.to_string(), exe.to_string());
+        known
+            .iter()
+            .map(|(a, p)| format!("{a}\t{p}\n"))
+            .collect::<String>()
+    };
+    if let Some(path) = file() {
+        ensure_dir(&path);
         let _ = std::fs::write(path.with_file_name("screentime_apps.tsv"), text);
     }
 }
@@ -173,10 +196,14 @@ pub fn sample() {
         let passed = log.last.elapsed().as_secs_f32().round().min(10.0) as u32;
         log.last = Instant::now();
         if let Some(app) = app {
-            *log.seconds
-                .entry((day, app.replace('\t', " ")))
-                .or_default() += passed;
+            let key = if app.contains('\t') {
+                app.replace('\t', " ")
+            } else {
+                app
+            };
+            *log.seconds.entry((day, key)).or_default() += passed;
             log.unsaved += 1;
+            REVISION.fetch_add(1, Ordering::Relaxed);
         }
         log.unsaved >= 12
     };
@@ -186,40 +213,58 @@ pub fn sample() {
 }
 
 pub fn save() {
-    let mut guard = log();
-    let (Some(log), Some(path)) = (guard.as_mut(), file()) else {
-        return;
+    let (text, path, snapshot_unsaved) = {
+        let guard = log();
+        let (Some(log), Some(path)) = (guard.as_ref(), file()) else {
+            return;
+        };
+        let text: String = log
+            .seconds
+            .iter()
+            .map(|((day, app), spent)| format!("{day}\t{app}\t{spent}\n"))
+            .collect();
+        (text, path, log.unsaved)
     };
-    let text: String = log
-        .seconds
-        .iter()
-        .map(|((day, app), spent)| format!("{day}\t{app}\t{spent}\n"))
-        .collect();
-    if let Some(folder) = path.parent() {
-        let _ = std::fs::create_dir_all(folder);
-    }
+    ensure_dir(&path);
     // write aside then swap, so a crash can't leave half a file
     let temp = path.with_extension("tmp");
     if std::fs::write(&temp, text).is_ok() && std::fs::rename(&temp, &path).is_ok() {
-        log.unsaved = 0;
+        if let Some(log) = log().as_mut() {
+            log.unsaved = log.unsaved.saturating_sub(snapshot_unsaved);
+        }
     }
+}
+
+// Total seconds between two days without allocating or sorting
+pub fn total(from: i64, to: i64) -> u32 {
+    let guard = log();
+    let Some(log) = guard.as_ref() else {
+        return 0;
+    };
+    log.seconds
+        .range((from, String::new())..(to + 1, String::new()))
+        .map(|(_, spent)| *spent)
+        .sum()
 }
 
 // Seconds per app between two days, biggest first
 pub fn per_app(from: i64, to: i64) -> Vec<(String, u32)> {
-    let mut sums = BTreeMap::<String, u32>::new();
-    if let Some(log) = log().as_ref() {
+    let mut list: Vec<(String, u32)> = {
+        let guard = log();
+        let Some(log) = guard.as_ref() else {
+            return Vec::new();
+        };
+        let mut sums = BTreeMap::<&str, u32>::new();
         for ((_, app), spent) in log
             .seconds
             .range((from, String::new())..(to + 1, String::new()))
         {
-            match sums.get_mut(app) {
-                Some(sum) => *sum += spent,
-                None => drop(sums.insert(app.clone(), *spent)),
-            }
+            *sums.entry(app.as_str()).or_default() += spent;
         }
-    }
-    let mut list: Vec<_> = sums.into_iter().collect();
+        sums.into_iter()
+            .map(|(app, spent)| (app.to_string(), spent))
+            .collect()
+    };
     list.sort_by_key(|(_, spent)| std::cmp::Reverse(*spent));
     list
 }

@@ -53,11 +53,45 @@ const MONTHS: [&str; 12] = [
     "November",
     "December",
 ];
+const DAY_LABELS: [&str; 31] = [
+    "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "17",
+    "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31",
+];
+
+struct AppRow {
+    name: String,
+    initial: String,
+    pretty: String,
+    spent: u32,
+    color: u32,
+}
+
+#[derive(PartialEq, Eq)]
+struct Key {
+    today: i64,
+    range: usize,
+    picked: Option<i64>,
+    sunday_first: bool,
+    revision: u64,
+}
+
+struct Snapshot {
+    key: Key,
+    month: Month,
+    heading: String,
+    versus: &'static str,
+    apps: Vec<AppRow>,
+    total: u32,
+    old: u32,
+    days: [u32; 31],
+    busiest: u32,
+}
 
 thread_local! {
     static RANGE: Cell<usize> = const { Cell::new(0) };
     static PICKED: Cell<Option<i64>> = const { Cell::new(None) };
     static SCROLL: Cell<usize> = const { Cell::new(0) };
+    static SNAPSHOT: RefCell<Option<Snapshot>> = const { RefCell::new(None) };
 }
 
 pub const WM_ICONS: u32 = WM_APP + 30;
@@ -74,7 +108,7 @@ pub fn start(hwnd: HWND) {
 }
 
 // Turns finished loads into bitmaps, then asks for the ones still missing
-fn prepare_icons(target: &ID2D1RenderTarget, visible: &[(String, u32)]) {
+fn prepare_icons(target: &ID2D1RenderTarget, visible: &[AppRow]) {
     let done = std::mem::take(&mut *LOADED.lock().unwrap_or_else(|e| e.into_inner()));
     BITMAPS.with_borrow_mut(|cache| {
         for (app, icon) in done {
@@ -103,8 +137,8 @@ fn prepare_icons(target: &ID2D1RenderTarget, visible: &[(String, u32)]) {
 
         let wanted: Vec<(String, String)> = visible
             .iter()
-            .filter(|(app, _)| !cache.contains_key(app))
-            .filter_map(|(app, _)| Some((app.clone(), screentime::path_of(app)?)))
+            .filter(|row| !cache.contains_key(&row.name))
+            .filter_map(|row| Some((row.name.clone(), screentime::path_of(&row.name)?)))
             .collect();
         if wanted.is_empty() {
             return;
@@ -159,6 +193,7 @@ struct Month {
     before: i64,   // first day of last month
     offset: usize, // empty cells before day 1
     index: usize,  // 0 = January
+    sunday_first: bool,
 }
 
 fn month() -> Month {
@@ -175,11 +210,8 @@ fn month() -> Month {
     } else {
         to_days(y, m - 1, 1)
     };
-    let week_start = if prefs::read(|p| p.sunday_first) {
-        0
-    } else {
-        1
-    };
+    let sunday_first = prefs::read(|p| p.sunday_first);
+    let week_start = if sunday_first { 0 } else { 1 };
     Month {
         today: to_days(y, m, now.wDay.into()),
         first,
@@ -187,7 +219,62 @@ fn month() -> Month {
         before,
         offset: (weekday(first) - week_start).rem_euclid(7) as usize,
         index: m as usize - 1,
+        sunday_first,
     }
+}
+
+fn with_snapshot<R>(f: impl FnOnce(&Snapshot) -> R) -> R {
+    let m = month();
+    let key = Key {
+        today: m.today,
+        range: RANGE.get(),
+        picked: PICKED.get(),
+        sunday_first: m.sunday_first,
+        revision: screentime::revision(),
+    };
+    SNAPSHOT.with_borrow_mut(|slot| {
+        let rebuild = slot.as_ref().is_none_or(|s| s.key != key);
+        if rebuild {
+            let (from, to, old_from, old_to, heading, versus) = period(&m);
+            let raw = screentime::per_app(from, to);
+            let total: u32 = raw.iter().map(|a| a.1).sum();
+            let old = screentime::total(old_from, old_to);
+            let mut days = [0u32; 31];
+            screentime::per_day(m.first, &mut days[..m.length]);
+            let busiest = days.iter().copied().max().unwrap_or(0).max(1);
+            let apps = raw
+                .into_iter()
+                .map(|(name, spent)| {
+                    let color = COLORS[name.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
+                    let mut letters = name.chars();
+                    let initial = letters
+                        .next()
+                        .map(|c| c.to_uppercase().to_string())
+                        .unwrap_or_default();
+                    let pretty = format!("{initial}{}", letters.as_str());
+                    AppRow {
+                        name,
+                        initial,
+                        pretty,
+                        spent,
+                        color,
+                    }
+                })
+                .collect();
+            *slot = Some(Snapshot {
+                key,
+                month: m,
+                heading,
+                versus,
+                apps,
+                total,
+                old,
+                days,
+                busiest,
+            });
+        }
+        f(slot.as_ref().unwrap())
+    })
 }
 
 // (from, to, earlier from, earlier to, heading, what it's compared with)
@@ -276,189 +363,177 @@ pub fn draw(
     let right = DWRITE_TEXT_ALIGNMENT_TRAILING;
     let center = DWRITE_TEXT_ALIGNMENT_CENTER;
 
-    let m = month();
-    let picked = PICKED.get();
-    let (from, to, old_from, old_to, heading, versus) = period(&m);
-    let apps = screentime::per_app(from, to);
-    let total: u32 = apps.iter().map(|a| a.1).sum();
-    let old: u32 = screentime::per_app(old_from, old_to)
-        .iter()
-        .map(|a| a.1)
-        .sum();
+    with_snapshot(|s| {
+        let m = &s.month;
+        let picked = s.key.picked;
+        let apps = &s.apps;
+        let total = s.total;
+        let old = s.old;
 
-    // ---- range switch ----
-    fill([PAD, TOP, 224.0, 26.0], 13.0, 0x000000, 0.25);
-    for (i, label) in ["Today", "7 days", "Month"].into_iter().enumerate() {
-        let rect = range_rect(i);
-        let on = picked.is_none() && RANGE.get() == i;
-        let hot = fx::zone(rect);
-        if on {
-            fill(rect, 11.0, ACCENT, 0.96);
-        } else {
-            hot.glow(target, brush, 11.0, alpha);
-        }
-        text(
-            label,
-            &fonts.tile_title,
-            center,
-            if on { DARK } else { MUTED },
-            rect,
-        );
-    }
-
-    // ---- total ----
-    text(
-        &heading,
-        &fonts.date,
-        left,
-        MUTED,
-        [PAD, 116.0, 240.0, 16.0],
-    );
-    let (x, y, k) = (PAD, 131.0, 1.5);
-    unsafe {
-        target.SetTransform(&Matrix3x2 {
-            M11: k,
-            M12: 0.0,
-            M21: 0.0,
-            M22: k,
-            M31: x * (1.0 - k),
-            M32: y * (1.0 - k),
-        });
-        text(
-            &duration(total),
-            &fonts.hero,
-            left,
-            INK,
-            [x, y, 160.0, 28.0],
-        );
-        target.SetTransform(&Matrix3x2::identity());
-    }
-    let compare = if old == 0 {
-        "Nothing earlier to compare".to_string()
-    } else {
-        let change = (i64::from(total) - i64::from(old)) * 100 / i64::from(old);
-        let way = if change >= 0 { "more" } else { "less" };
-        format!("{}% {way} than {versus}", change.abs())
-    };
-    text(
-        &compare,
-        &fonts.date,
-        left,
-        ACCENT,
-        [PAD, 173.0, 245.0, 16.0],
-    );
-
-    // ---- month heatmap ----
-    let sunday = prefs::read(|p| p.sunday_first);
-    for col in 0..7 {
-        let day = (col + usize::from(!sunday)) % 7;
-        let [dx, _, w, _] = day_rect(col);
-        let letter = ["S", "M", "T", "W", "T", "F", "S"][day];
-        text(letter, &fonts.tile_sub, center, MUTED, [dx, 192.0, w, 14.0]);
-    }
-    let mut days = [0u32; 31];
-    screentime::per_day(m.first, &mut days[..m.length]);
-    let busiest = days.iter().copied().max().unwrap_or(0).max(1);
-    for (i, &spent) in days.iter().take(m.length).enumerate() {
-        let day = m.first + i as i64;
-        let rect = day_rect(m.offset + i);
-        let chosen = picked == Some(day);
-        if chosen {
-            fill(rect, 7.0, INK, 1.0);
-        } else if spent > 0 {
-            fill(
+        // ---- range switch ----
+        fill([PAD, TOP, 224.0, 26.0], 13.0, 0x000000, 0.25);
+        for (i, label) in ["Today", "7 days", "Month"].into_iter().enumerate() {
+            let rect = range_rect(i);
+            let on = picked.is_none() && s.key.range == i;
+            let hot = fx::zone(rect);
+            if on {
+                fill(rect, 11.0, ACCENT, 0.96);
+            } else {
+                hot.glow(target, brush, 11.0, alpha);
+            }
+            text(
+                label,
+                &fonts.tile_title,
+                center,
+                if on { DARK } else { MUTED },
                 rect,
-                7.0,
-                ACCENT,
-                0.12 + 0.55 * spent as f32 / busiest as f32,
             );
-        } else {
-            fill(rect, 7.0, 0xFFFFFF, 0.04);
         }
-        if day <= m.today {
-            fx::zone(rect).glow(target, brush, 7.0, alpha);
-        }
-        let color = if chosen {
-            DARK
-        } else if day > m.today {
-            0x5E586C
-        } else if day == m.today {
-            0xFFD98A
-        } else {
-            INK
-        };
-        text(&(i + 1).to_string(), &fonts.tile_sub, center, color, rect);
-    }
 
-    // ---- apps ----
-    let w = width - PAD - LIST_X;
-    if apps.is_empty() {
+        // ---- total ----
         text(
-            "Nothing tracked here",
-            &fonts.time,
-            center,
-            INK,
-            [LIST_X, 180.0, w, 22.0],
-        );
-        text(
-            "Usage shows up as you work",
+            &s.heading,
             &fonts.date,
-            center,
-            MUTED,
-            [LIST_X, 203.0, w, 18.0],
-        );
-        return;
-    }
-    let first = SCROLL.get().min(apps.len().saturating_sub(SHOWN));
-    SCROLL.set(first);
-    let end = (first + SHOWN).min(apps.len());
-    prepare_icons(target, &apps[first..end]);
-    let top = apps[0].1.max(1) as f32;
-    for (row, (name, spent)) in apps.iter().skip(first).take(SHOWN).enumerate() {
-        let y = TOP + ROW * row as f32;
-        let color = COLORS[name.bytes().map(usize::from).sum::<usize>() % COLORS.len()];
-        fill([LIST_X, y, w, 38.0], 12.0, 0xFFFFFF, 0.045);
-        let avatar = [LIST_X + 8.0, y + 5.0, 28.0, 28.0];
-        let mut letters = name.chars();
-        let initial = letters
-            .next()
-            .map(|c| c.to_uppercase().to_string())
-            .unwrap_or_default();
-        if !draw_icon(target, name, avatar, alpha) {
-            fill(avatar, 9.0, color, 0.22);
-            text(&initial, &fonts.time, center, color, avatar);
-        }
-        let pretty = format!("{initial}{}", letters.as_str());
-        let tx = LIST_X + 44.0;
-        text(
-            &pretty,
-            &fonts.tile_title,
             left,
-            INK,
-            [tx, y + 4.0, w - 140.0, 18.0],
-        );
-        text(
-            &duration(*spent),
-            &fonts.date,
-            right,
             MUTED,
-            [LIST_X + w - 92.0, y + 4.0, 80.0, 18.0],
+            [PAD, 116.0, 240.0, 16.0],
         );
-        let track = w - 56.0;
-        fill([tx, y + 27.0, track, 4.0], 2.0, 0xFFFFFF, 0.08);
-        fill(
-            [tx, y + 27.0, (track * *spent as f32 / top).max(4.0), 4.0],
-            2.0,
-            color,
-            0.9,
+        let (x, y, k) = (PAD, 131.0, 1.5);
+        unsafe {
+            target.SetTransform(&Matrix3x2 {
+                M11: k,
+                M12: 0.0,
+                M21: 0.0,
+                M22: k,
+                M31: x * (1.0 - k),
+                M32: y * (1.0 - k),
+            });
+            text(
+                &duration(total),
+                &fonts.hero,
+                left,
+                INK,
+                [x, y, 160.0, 28.0],
+            );
+            target.SetTransform(&Matrix3x2::identity());
+        }
+        let compare = if old == 0 {
+            "Nothing earlier to compare".to_string()
+        } else {
+            let change = (i64::from(total) - i64::from(old)) * 100 / i64::from(old);
+            let way = if change >= 0 { "more" } else { "less" };
+            format!("{}% {way} than {}", change.abs(), s.versus)
+        };
+        text(
+            &compare,
+            &fonts.date,
+            left,
+            ACCENT,
+            [PAD, 173.0, 245.0, 16.0],
         );
-    }
-    if apps.len() > SHOWN {
-        let track = ROW * SHOWN as f32 - 3.0;
-        let thumb = (track * SHOWN as f32 / apps.len() as f32).max(18.0);
-        let at = first as f32 / (apps.len() - SHOWN) as f32 * (track - thumb);
-        fill([width - 9.0, TOP + at, 3.0, thumb], 1.5, ACCENT, 0.5);
-    }
+
+        // ---- month heatmap ----
+        let sunday = m.sunday_first;
+        for col in 0..7 {
+            let day = (col + usize::from(!sunday)) % 7;
+            let [dx, _, w, _] = day_rect(col);
+            let letter = ["S", "M", "T", "W", "T", "F", "S"][day];
+            text(letter, &fonts.tile_sub, center, MUTED, [dx, 192.0, w, 14.0]);
+        }
+        for (i, &spent) in s.days.iter().take(m.length).enumerate() {
+            let day = m.first + i as i64;
+            let rect = day_rect(m.offset + i);
+            let chosen = picked == Some(day);
+            if chosen {
+                fill(rect, 7.0, INK, 1.0);
+            } else if spent > 0 {
+                fill(
+                    rect,
+                    7.0,
+                    ACCENT,
+                    0.12 + 0.55 * spent as f32 / s.busiest as f32,
+                );
+            } else {
+                fill(rect, 7.0, 0xFFFFFF, 0.04);
+            }
+            if day <= m.today {
+                fx::zone(rect).glow(target, brush, 7.0, alpha);
+            }
+            let color = if chosen {
+                DARK
+            } else if day > m.today {
+                0x5E586C
+            } else if day == m.today {
+                0xFFD98A
+            } else {
+                INK
+            };
+            text(DAY_LABELS[i], &fonts.tile_sub, center, color, rect);
+        }
+
+        // ---- apps ----
+        let w = width - PAD - LIST_X;
+        if apps.is_empty() {
+            text(
+                "Nothing tracked here",
+                &fonts.time,
+                center,
+                INK,
+                [LIST_X, 180.0, w, 22.0],
+            );
+            text(
+                "Usage shows up as you work",
+                &fonts.date,
+                center,
+                MUTED,
+                [LIST_X, 203.0, w, 18.0],
+            );
+            return;
+        }
+        let first = SCROLL.get().min(apps.len().saturating_sub(SHOWN));
+        SCROLL.set(first);
+        let end = (first + SHOWN).min(apps.len());
+        prepare_icons(target, &apps[first..end]);
+        let top = apps[0].spent.max(1) as f32;
+        for (row, app) in apps.iter().skip(first).take(SHOWN).enumerate() {
+            let y = TOP + ROW * row as f32;
+            fill([LIST_X, y, w, 38.0], 12.0, 0xFFFFFF, 0.045);
+            let avatar = [LIST_X + 8.0, y + 5.0, 28.0, 28.0];
+            if !draw_icon(target, &app.name, avatar, alpha) {
+                fill(avatar, 9.0, app.color, 0.22);
+                text(&app.initial, &fonts.time, center, app.color, avatar);
+            }
+            let tx = LIST_X + 44.0;
+            text(
+                &app.pretty,
+                &fonts.tile_title,
+                left,
+                INK,
+                [tx, y + 4.0, w - 140.0, 18.0],
+            );
+            text(
+                &duration(app.spent),
+                &fonts.date,
+                right,
+                MUTED,
+                [LIST_X + w - 92.0, y + 4.0, 80.0, 18.0],
+            );
+            let track = w - 56.0;
+            fill([tx, y + 27.0, track, 4.0], 2.0, 0xFFFFFF, 0.08);
+            fill(
+                [tx, y + 27.0, (track * app.spent as f32 / top).max(4.0), 4.0],
+                2.0,
+                app.color,
+                0.9,
+            );
+        }
+        if apps.len() > SHOWN {
+            let track = ROW * SHOWN as f32 - 3.0;
+            let thumb = (track * SHOWN as f32 / apps.len() as f32).max(18.0);
+            let at = first as f32 / (apps.len() - SHOWN) as f32 * (track - thumb);
+            fill([width - 9.0, TOP + at, 3.0, thumb], 1.5, ACCENT, 0.5);
+        }
+    });
 }
 
 pub fn click(x: f32, y: f32) {
@@ -479,8 +554,7 @@ pub fn click(x: f32, y: f32) {
 }
 
 pub fn scroll(down: bool) {
-    let (from, to, ..) = period(&month());
-    let last = screentime::per_app(from, to).len().saturating_sub(SHOWN);
+    let last = with_snapshot(|s| s.apps.len()).saturating_sub(SHOWN);
     let next = if down {
         SCROLL.get() + 1
     } else {
