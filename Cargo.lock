@@ -3,6 +3,19 @@
 version = 4
 
 [[package]]
+name = "Belovyn"
+version = "0.2.0"
+dependencies = [
+ "sysinfo",
+ "ureq",
+ "windows",
+ "windows-core",
+ "windows-numerics",
+ "winreg",
+ "winresource",
+]
+
+[[package]]
 name = "adler2"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -25,19 +38,6 @@ name = "base64ct"
 version = "1.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2af50177e190e07a26ab74f8b1efbfe2ef87da2116221318cb1c2e82baf7de06"
-
-[[package]]
-name = "belovyn"
-version = "0.2.0"
-dependencies = [
- "sysinfo",
- "ureq",
- "windows",
- "windows-core",
- "windows-numerics",
- "winreg",
- "winresource",
-]
 
 [[package]]
 name = "bitflags"
