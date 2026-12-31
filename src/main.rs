@@ -26,6 +26,7 @@ mod shelf;
 mod sysmon;
 mod system;
 mod timers;
+mod todo;
 mod tools;
 mod tray;
 mod ui;
@@ -138,6 +139,7 @@ impl App {
             0 => tools::typing(),
             4 => calendar::editing(),
             5 => weather::editing(),
+            7 => todo::editing(),
             _ => false,
         };
         wants_keys && self.open.to > 0.0 && unsafe { GetFocus() } == hwnd
@@ -152,6 +154,7 @@ impl App {
         weather::finish();
         timers::finish();
         notes::finish();
+        todo::finish();
         self.tab = tab;
         self.pill.go(ui::slot(tab) as f32);
         notif_page::settle();
@@ -163,7 +166,7 @@ impl App {
         let notes = self.tab == 0 && tools::notes_open();
         let wide = if matches!(self.tab, 3..=6) { 1.0 } else { 0.0 };
         let clip = self.tab == 0 && tools::clipboard_open();
-        let tall = if notes || clip || matches!(self.tab, 2 | 6) {
+        let tall = if notes || clip || matches!(self.tab, 2 | 6 | 7) {
             1.0
         } else {
             0.0
@@ -185,8 +188,14 @@ impl App {
             calendar::finish();
             weather::finish();
             timers::leave();
-            notifs::acknowledge();
+            let is_task = notifs::state()
+                .alert()
+                .is_some_and(|(i, _)| i.id == 0 && i.title.starts_with("Due"));
+            if !is_task {
+                notifs::acknowledge();
+            }
             notes::finish();
+            todo::finish();
         }
         self.open.go(to);
         animate(hwnd);
@@ -244,6 +253,7 @@ impl App {
             || lyrics_view::animating()
             || calendar::animating()
             || (self.open.value > 0.0 && self.tab == 3 && shelf::animating())
+            || (self.open.value > 0.0 && self.tab == 7 && todo::animating())
             || notif_page::animating()
             || notes::animating()
             || fx::animating();
@@ -305,6 +315,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_KEYDOWN => with_app(|app| {
+            if app.tab == 7 && app.typing(hwnd) && todo::keydown(wp.0 as u32) {
+                todo::wake(hwnd);
+                app.render(hwnd);
+            }
             if app.tab == 5 && app.typing(hwnd) && weather::keydown(wp.0 as u32) {
                 app.render(hwnd);
             }
@@ -383,10 +397,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let handle = match app.tab {
                 4 => calendar::key,
                 5 => weather::key,
+                7 => todo::key,
                 _ => tools::key,
             };
             if app.typing(hwnd) && typed.is_some_and(handle) {
                 eyes::typed(matches!(wp.0, 0x08 | 0x7F));
+                todo::wake(hwnd);
                 app.render(hwnd);
                 if notes::animating() {
                     animate(hwnd);
@@ -397,6 +413,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_KILLFOCUS => with_app(|app| {
             calendar::finish();
             weather::finish();
+            todo::finish();
             let (mut cursor, mut area) = (POINT::default(), RECT::default());
             unsafe {
                 let _ = GetCursorPos(&mut cursor);
@@ -431,8 +448,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     && app.tab != 2
                     && notif_page::peek_hit(x, y, app.width())
                 {
-                    // the timer's alert leads to the timer, others to the list
-                    if notifs::acknowledge() {
+                    let task = notifs::state()
+                        .alert()
+                        .is_some_and(|(i, _)| i.id == 0 && i.title.starts_with("Due"));
+                    let own = notifs::acknowledge();
+                    if task {
+                        app.set_tab(hwnd, 7);
+                    } else if own {
                         tools::show_timer();
                         app.set_tab(hwnd, 0);
                     } else {
@@ -482,6 +504,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     }
                     app.render(hwnd);
                     if calendar::animating() {
+                        animate(hwnd);
+                    }
+                    handled = true;
+                } else if app.tab == 7 && app.open.value >= 0.9 {
+                    todo::click(x, y, app.width());
+                    if todo::editing() {
+                        unsafe {
+                            let _ = SetForegroundWindow(hwnd);
+                            let _ = SetFocus(Some(hwnd));
+                        }
+                    }
+                    todo::wake(hwnd);
+                    app.render(hwnd);
+                    if todo::animating() {
                         animate(hwnd);
                     }
                     handled = true;
@@ -558,9 +594,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     3 => shelf::scroll(down),
                     4 => calendar::scroll(down),
                     6 => screen_page::scroll(down),
+                    7 => todo::scroll(down),
                     _ => return,
                 }
                 app.render(hwnd);
+                if app.tab == 7 && todo::animating() {
+                    animate(hwnd);
+                }
             }
         }),
         WM_CLIPBOARDUPDATE => {
@@ -645,6 +685,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             settings::open();
         }
+        WM_TIMER if wp.0 == todo::CARET => with_app(|app| {
+            if app.tab == 7 && app.typing(hwnd) {
+                todo::blink();
+                app.render(hwnd);
+            } else {
+                unsafe {
+                    let _ = KillTimer(Some(hwnd), todo::CARET);
+                }
+            }
+        }),
+        WM_TIMER if wp.0 == todo::REMIND => with_app(|app| {
+            if todo::remind() {
+                eyes::wink();
+            }
+            app.render(hwnd);
+        }),
 
         // drawn twice: moving to another screen can change the DPI
         settings::WM_SETTINGS => with_app(|app| {
@@ -734,6 +790,7 @@ fn main() -> Result<()> {
         notes::start(hwnd);
         shelf::start(hwnd);
         weather::start(hwnd);
+        todo::start(hwnd);
         dragdrop::register(hwnd)?;
         eyedropper::init(hwnd);
         let _ =
