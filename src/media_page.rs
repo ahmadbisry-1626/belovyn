@@ -4,7 +4,10 @@ use crate::{
     ui::{Fonts, rgba, rounded, utf16},
     volume,
 };
-use std::cell::{Cell, RefCell};
+use std::{
+    cell::{Cell, RefCell},
+    sync::Arc,
+};
 use windows::Win32::{
     Foundation::LPARAM,
     Graphics::{
@@ -50,9 +53,10 @@ const LABEL_LYRICS: &[u16] = &[
 
 thread_local! {
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
+    static SEEK: Cell<Option<f32>> = const { Cell::new(None) };
     static WAVE_STYLE: RefCell<Option<ID2D1StrokeStyle>> = const { RefCell::new(None) };
     static COVER_CACHE: RefCell<Option<(u64, u32, ID2D1BitmapBrush)>> = const { RefCell::new(None) };
-    static NOTCH_COVER_CACHE: RefCell<Option<(usize, u32, ID2D1BitmapBrush)>> = const { RefCell::new(None) };
+    static NOTCH_COVER_CACHE: RefCell<Option<(Arc<Vec<u8>>, u32, ID2D1BitmapBrush)>> = const { RefCell::new(None) };
 }
 
 fn right_edge(width: f32) -> f32 {
@@ -213,7 +217,9 @@ pub fn draw(
             [LEFT, 122.0, right, 140.0],
         );
 
-        let done = track.position() as f32 / track.duration_ms.max(1) as f32;
+        let done = SEEK
+            .get()
+            .unwrap_or_else(|| track.position() as f32 / track.duration_ms.max(1) as f32);
         let knob = LEFT + (right - LEFT) * done;
         let seek = fx::zone([LEFT, BAR_Y - 8.0, right - LEFT, 16.0]);
         fill(knob, BAR_Y - 1.5, right - knob, 3.0, 1.5, 0xFFFFFF, 0.14);
@@ -233,7 +239,7 @@ pub fn draw(
         );
 
         text(
-            &time(track.position()),
+            &time((track.duration_ms as f32 * done) as u64),
             &fonts.date,
             INK_SUB,
             [LEFT, 160.0, LEFT + 50.0, 174.0],
@@ -414,16 +420,20 @@ fn cover_art_cached(
 }
 
 // Draws the cover into any rounded square (used by the notch)
-pub fn cover_art(target: &ID2D1RenderTarget, pixels: &[u8], shape: &D2D1_ROUNDED_RECT, alpha: f32) {
+pub fn cover_art(
+    target: &ID2D1RenderTarget,
+    pixels: &Arc<Vec<u8>>,
+    shape: &D2D1_ROUNDED_RECT,
+    alpha: f32,
+) {
     let rect = shape.rect;
     let side = rect.right - rect.left;
-    let key = pixels.as_ptr() as usize;
     let side_bits = side.to_bits();
     NOTCH_COVER_CACHE.with_borrow_mut(|slot| {
         let needs_rebuild =
-            !matches!(slot.as_ref(), Some((k, sb, _)) if *k == key && *sb == side_bits);
+            !matches!(slot.as_ref(), Some((k, sb, _)) if Arc::ptr_eq(k, pixels) && *sb == side_bits);
         if needs_rebuild {
-            *slot = build_cover_brush(target, pixels, side).map(|b| (key, side_bits, b));
+            *slot = build_cover_brush(target, pixels, side).map(|b| (pixels.clone(), side_bits, b));
         }
         if let Some((_, _, paint)) = slot.as_ref() {
             unsafe {
@@ -446,25 +456,48 @@ fn slide(x: f32, width: f32) {
     volume::set((x - (right_edge(width) - VOLUME_W)) / VOLUME_W);
 }
 
+fn seek_part(x: f32, width: f32) -> f32 {
+    ((x - LEFT) / (right_edge(width) - LEFT)).clamp(0.0, 1.0)
+}
+
 pub fn press(lp: LPARAM, scale: f32, width: f32) -> bool {
     let (x, y) = point(lp, scale);
     let right = right_edge(width);
-    let hit = !lyrics_view::is_open()
-        && (y - BUTTON_Y).abs() <= 11.0
-        && (right - VOLUME_W - 6.0..=right + 6.0).contains(&x);
-    DRAGGING.set(hit);
-    if hit {
+    let page = !lyrics_view::is_open();
+    let on_volume =
+        page && (y - BUTTON_Y).abs() <= 11.0 && (right - VOLUME_W - 6.0..=right + 6.0).contains(&x);
+    let on_bar = page
+        && media::now().is_some()
+        && (y - BAR_Y).abs() <= 8.0
+        && (LEFT - 4.0..=right + 4.0).contains(&x);
+    DRAGGING.set(on_volume);
+    SEEK.set(on_bar.then(|| seek_part(x, width)));
+    if on_volume {
         slide(x, width);
     }
-    hit
+    on_volume || on_bar
 }
 
 // Mouse moved with the button held
 pub fn drag(lp: LPARAM, scale: f32, width: f32) -> bool {
+    let x = point(lp, scale).0;
     if DRAGGING.get() {
-        slide(point(lp, scale).0, width);
+        slide(x, width);
     }
-    DRAGGING.get()
+    if SEEK.get().is_some() {
+        SEEK.set(Some(seek_part(x, width)));
+    }
+    DRAGGING.get() || SEEK.get().is_some()
+}
+
+// Jumps to where the bar was let go. False if it wasn't being dragged.
+pub fn release() -> bool {
+    let Some(part) = SEEK.take() else {
+        return false;
+    };
+    let duration = media::now().as_ref().map_or(0, |t| t.duration_ms);
+    media::send(Control::Seek((duration as f32 * part) as u64));
+    true
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
@@ -485,11 +518,7 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         return lyrics_view::open();
     }
 
-    if (y - BAR_Y).abs() <= 8.0 && (LEFT..right).contains(&x) {
-        let part = (x - LEFT) / (right - LEFT);
-        let duration = media::now().as_ref().map_or(0, |t| t.duration_ms);
-        media::send(Control::Seek((duration as f32 * part) as u64));
-    } else if (y - BUTTON_Y).abs() <= 17.0 {
+    if (y - BUTTON_Y).abs() <= 17.0 {
         if speaker.contains(&x) {
             volume::toggle_mute();
             return;

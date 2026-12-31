@@ -33,6 +33,7 @@ const DOW: f32 = 110.0;
 const ROWS_TOP: f32 = 127.0;
 const ROW: f32 = 20.5;
 const FADE_MS: f32 = 140.0;
+const DOT: f32 = 20.0; // diameter of the today and selected circles
 
 const INK: u32 = 0xfff6fa;
 const MUTED: u32 = 0x9a93a8;
@@ -40,7 +41,6 @@ const FAINT: u32 = 0x57525f;
 const DARK: u32 = 0x1e1b24;
 const RED: u32 = 0xff8a94;
 const ACCENT: u32 = 0xd8bbff;
-const PINK: u32 = 0xffb3d9;
 const AMBER: u32 = 0xffd98a;
 const MONTHS: [&str; 12] = [
     "January",
@@ -66,6 +66,28 @@ const DAYS: [&str; 7] = [
     "Saturday",
 ];
 
+// UTF-16 day numbers built at compile time, so the grid allocates nothing per frame
+const NUMBERS: [[u16; 2]; 31] = {
+    let mut table = [[0; 2]; 31];
+    let mut i = 0;
+    while i < 31 {
+        let n = i as u16 + 1;
+        table[i] = if n < 10 {
+            [b'0' as u16 + n, 0]
+        } else {
+            [b'0' as u16 + n / 10, b'0' as u16 + n % 10]
+        };
+        i += 1;
+    }
+    table
+};
+
+fn number(day: u32) -> &'static [u16] {
+    &NUMBERS[day as usize - 1][..if day < 10 { 1 } else { 2 }]
+}
+
+type Grid = [Day; 42];
+
 #[derive(Clone, Copy)]
 struct Day {
     number: i64, // days since 1970-01-01
@@ -77,7 +99,7 @@ struct Day {
 thread_local! {
     static VIEW: Cell<Option<(i64, i64)>> = const { Cell::new(None) }; // None = this month
     static SELECTED: Cell<Option<i64>> = const { Cell::new(None) }; // None = today
-    static CACHE: RefCell<((i64, i64, i64), Vec<Day>)> = RefCell::default();
+    static CACHE: Cell<Option<((i64, i64, i64), Grid)>> = const { Cell::new(None) };
     static NOTES: RefCell<HashMap<i64, String>> = RefCell::new(load_notes());
     static EDITING: Cell<Option<i64>> = const { Cell::new(None) };
     static BEFORE: RefCell<String> = RefCell::default(); // the note before editing, for Esc
@@ -124,10 +146,6 @@ fn save_note(day: i64, note: &str) {
 
 fn note_of(day: i64) -> String {
     NOTES.with_borrow(|n| n.get(&day).cloned().unwrap_or_default())
-}
-
-fn has_note(day: i64) -> bool {
-    NOTES.with_borrow(|n| n.get(&day).is_some_and(|s| !s.is_empty()))
 }
 
 // ---- typing on the island ----
@@ -294,31 +312,31 @@ fn week_start() -> i64 {
 }
 
 // The 42 cells of the shown month, rebuilt only when the month changes
-fn cells() -> Vec<Day> {
+fn cells() -> Grid {
     let (year, month) = view();
     let week = week_start();
-    CACHE.with_borrow_mut(|(key, days)| {
-        if *key != (year, month, week) {
-            let first = to_days(year, month, 1);
-            let start = first - (weekday(first) - week).rem_euclid(7);
-            let islamic = CalendarIdentifiers::UmAlQura().and_then(system).ok();
-            let chinese = CalendarIdentifiers::ChineseLunar().and_then(system).ok();
-            *days = (start..start + 42)
-                .map(|number| {
-                    let (_, m, d) = from_days(number);
-                    let holiday = holiday(number, islamic.as_ref(), chinese.as_ref());
-                    Day {
-                        number,
-                        day: d as u32,
-                        outside: m != month,
-                        holiday,
-                    }
-                })
-                .collect();
-            *key = (year, month, week);
+    let key = (year, month, week);
+    if let Some((cached, days)) = CACHE.get()
+        && cached == key
+    {
+        return days;
+    }
+    let first = to_days(year, month, 1);
+    let start = first - (weekday(first) - week).rem_euclid(7);
+    let islamic = CalendarIdentifiers::UmAlQura().and_then(system).ok();
+    let chinese = CalendarIdentifiers::ChineseLunar().and_then(system).ok();
+    let days = std::array::from_fn(|i| {
+        let number = start + i as i64;
+        let (_, m, d) = from_days(number);
+        Day {
+            number,
+            day: d as u32,
+            outside: m != month,
+            holiday: holiday(number, islamic.as_ref(), chinese.as_ref()),
         }
-        days.clone()
-    })
+    });
+    CACHE.set(Some((key, days)));
+    days
 }
 
 pub fn scroll(down: bool) {
@@ -429,7 +447,7 @@ fn paragraph(
             let mut metrics = DWRITE_HIT_TEST_METRICS::default();
             let len = note.encode_utf16().count() as u32;
             layout.HitTestTextPosition(len, false, &mut x, &mut y, &mut metrics)?;
-            brush.SetColor(&rgba(PINK, alpha));
+            brush.SetColor(&rgba(ACCENT, alpha));
             let bar = rounded(
                 left + x + 1.0,
                 top + y + 3.0,
@@ -450,11 +468,11 @@ pub fn draw(
     width: f32,
     alpha: f32,
 ) {
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| unsafe {
+    let glyphs = |s: &[u16], format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| unsafe {
         let [left, top, right, bottom] = rect;
         brush.SetColor(&rgba(color, alpha));
         target.DrawText(
-            &utf16(s),
+            s,
             format,
             &D2D_RECT_F {
                 left,
@@ -467,16 +485,17 @@ pub fn draw(
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, rect: [f32; 4]| {
+        glyphs(&utf16(s), format, color, rect);
+    };
     let panel = |x: f32, y: f32, w: f32, h: f32, r: f32, color: u32, a: f32| unsafe {
         brush.SetColor(&rgba(color, a * alpha));
         target.FillRoundedRectangle(&rounded(x, y, w, h, r), brush);
     };
-    // a soft round button that lights up under the cursor
-    let button = |rect: [f32; 4], color: u32, a: f32| {
+    // no background until the cursor is over it
+    let hover = |rect: [f32; 4]| {
         let hot = fx::zone(rect);
-        let [x, y, w, h] = hot.rect;
-        panel(x, y, w, h, h / 2.0, color, a);
-        hot.glow(target, brush, h / 2.0, alpha);
+        hot.glow(target, brush, hot.rect[3] / 2.0, alpha);
     };
 
     let cells = cells();
@@ -495,16 +514,16 @@ pub fn draw(
     );
     if away() {
         let x = grid_right - 108.0;
-        button([x, HEAD, 52.0, 20.0], ACCENT, 0.16);
+        hover([x, HEAD, 52.0, 20.0]);
         text(
             "Today",
             &fonts.body,
-            ACCENT,
+            MUTED,
             [x, HEAD, x + 52.0, HEAD + 19.0],
         );
     }
     for (x, arrow) in [(grid_right - 48.0, "‹"), (grid_right - 22.0, "›")] {
-        button([x, HEAD, 20.0, 20.0], 0xffffff, 0.06);
+        hover([x, HEAD, 20.0, 20.0]);
         text(
             arrow,
             &fonts.body,
@@ -516,77 +535,57 @@ pub fn draw(
     let w = GRID_W / 7.0;
     for column in 0..7 {
         let weekday = (column + week_start() as usize) % 7;
-        let color = if weekday == 0 { RED } else { MUTED };
         let x = PAD + w * column as f32;
         text(
             &DAYS[weekday][..3],
             &fonts.mini_label,
-            color,
+            MUTED,
             [x, DOW, x + w, ROWS_TOP - 2.0],
         );
     }
 
-    // ---- hover, then the blob, then numbers on top ----
-    let spot = |i: usize| ((i % 7) as f32, (i / 7) as f32);
-    let center =
-        |(column, row): (f32, f32)| (PAD + w * (column + 0.5), ROWS_TOP + ROW * (row + 0.5));
-    for i in 0..cells.len() {
-        let (cx, cy) = center(spot(i));
-        let hot = fx::zone([cx - 18.0, cy - 10.0, 36.0, 20.0]);
-        let [x, y, hw, hh] = hot.rect;
-        panel(x, y, hw, hh, hh / 2.0, 0xffffff, 0.09 * hot.amount);
-    }
-
+    // ---- the grid: one circle for today or the chosen day, numbers on top ----
     let fade = picked_fade(selected);
-    let chosen = cells.iter().position(|d| d.number == selected).map(spot);
-    if let Some(pos) = chosen {
-        let (cx, cy) = center(pos);
-        let [left, top, pw, ph] = [cx - 18.0, cy - 10.0, 36.0, 20.0];
-        panel(left - 2.5, top - 2.5, pw + 5.0, ph + 5.0, 12.5, ACCENT, 0.12 * fade);
-        panel(left, top, pw, ph, 10.0, ACCENT, 0.96 * fade);
-    }
+    NOTES.with_borrow(|notes| {
+        for (i, day) in cells.iter().enumerate() {
+            let (column, row) = ((i % 7) as f32, (i / 7) as f32);
+            let (cx, cy) = (PAD + w * (column + 0.5), ROWS_TOP + ROW * (row + 0.5));
+            let circle = |color: u32, a: f32| {
+                let r = DOT / 2.0;
+                panel(cx - r, cy - r, DOT, DOT, r, color, a);
+            };
+            // the whole cell is clickable, only the circle lights up
+            let hot = fx::zone([cx - w / 2.0, cy - ROW / 2.0, w, ROW]);
+            if day.number == today {
+                circle(ACCENT, 1.0);
+            } else if day.number == selected {
+                circle(0xffffff, 0.16 * fade);
+            } else if hot.amount > 0.0 {
+                circle(0xffffff, 0.08 * hot.amount);
+            }
 
-    for (i, day) in cells.iter().enumerate() {
-        let (cx, cy) = center(spot(i));
-        let covered = day.number == selected;
-        let sunday = weekday(day.number) == 0;
-        let color = if covered {
-            DARK
-        } else if day.outside {
-            FAINT
-        } else if day.holiday.is_some() || sunday {
-            RED
-        } else if day.number == today {
-            ACCENT
-        } else {
-            INK
-        };
-        let format = if day.number == today || covered {
-            &fonts.time
-        } else {
-            &fonts.body
-        };
-        let half = if day.number == today || covered {
-            // time is left aligned, so center it by hand
-            if day.day < 10 { 4.0 } else { 8.0 }
-        } else {
-            w / 2.0
-        };
-        text(
-            &day.day.to_string(),
-            format,
-            color,
-            [cx - half, cy - 11.0, cx + half + 6.0, cy + 9.0],
-        );
+            let color = if day.number == today {
+                DARK
+            } else if day.outside {
+                FAINT
+            } else if day.holiday.is_some() {
+                RED
+            } else {
+                INK
+            };
+            glyphs(
+                number(day.day),
+                &fonts.body,
+                color,
+                [cx - w / 2.0, cy - 11.0, cx + w / 2.0, cy + 9.0],
+            );
 
-        // today keeps a little underline, a note gets an amber dot
-        if day.number == today && !covered {
-            panel(cx - 6.0, cy + 8.0, 12.0, 2.5, 1.25, ACCENT, 1.0);
+            // a note gets an amber dot
+            if notes.contains_key(&day.number) {
+                panel(cx + 11.0, cy - 8.0, 5.0, 5.0, 2.5, AMBER, 1.0);
+            }
         }
-        if has_note(day.number) {
-            panel(cx + 11.0, cy - 8.0, 5.0, 5.0, 2.5, AMBER, 1.0);
-        }
-    }
+    });
 
     // ---- the chosen day ----
     let right = width - PAD;
@@ -600,39 +599,43 @@ pub fn draw(
         INK,
         [left, 94.0, left + 40.0, 130.0],
     );
+    // the month is only worth saying when the grid shows a different one
+    let elsewhere = (sy, sm) != (year, month);
+    let name_top = if elsewhere { 96.0 } else { 103.0 };
     text(
         DAYS[weekday(selected) as usize],
         &fonts.time,
-        ACCENT,
-        [left + 44.0, 96.0, inner, 114.0],
+        INK,
+        [left + 44.0, name_top, inner, name_top + 18.0],
     );
-    let month_year = format!("{} {sy}", MONTHS[sm as usize - 1]);
-    text(
-        &month_year,
-        &fonts.date,
-        MUTED,
-        [left + 44.0, 112.0, inner, 127.0],
-    );
-
-    let chip = inner - 68.0;
-    panel(chip, 98.0, 68.0, 18.0, 9.0, ACCENT, 0.14);
-    text(
-        &relative(selected - today),
-        &fonts.mini_label,
-        ACCENT,
-        [chip, 98.0, inner, 115.0],
-    );
+    if elsewhere {
+        let month_year = format!("{} {sy}", MONTHS[sm as usize - 1]);
+        text(
+            &month_year,
+            &fonts.date,
+            MUTED,
+            [left + 44.0, 112.0, inner, 127.0],
+        );
+    }
 
     let note = note_of(selected);
     let typing = EDITING.get() == Some(selected);
 
-    if !note.is_empty() {
-        let x = chip - 26.0;
-        button([x, 97.0, 20.0, 20.0], RED, 0.14);
+    if selected != today {
         text(
-            "\u{E74D}",
+            &relative(selected - today),
+            &fonts.mini_label,
+            MUTED,
+            [inner - 96.0, 98.0, inner - 24.0, 115.0],
+        );
+    }
+    if !note.is_empty() {
+        let x = inner - 20.0;
+        hover([x, 97.0, 20.0, 20.0]);
+        glyphs(
+            &[0xE74D],
             &fonts.icon_centered,
-            RED,
+            MUTED,
             [x, 97.0, x + 20.0, 117.0],
         );
     }
@@ -648,26 +651,21 @@ pub fn draw(
         top = 152.0;
     }
 
-    // the note box: click it and type
+    // the note area: click it and type
     let hot = fx::zone([CARD + 8.0, top, right - CARD - 16.0, 224.0 - top]);
-    let [x, y, bw, bh] = hot.rect;
-    if typing {
-        panel(x, y, bw, bh, 12.0, PINK, 0.10);
-    } else {
-        panel(x, y, bw, bh, 12.0, 0xffffff, 0.05 + 0.05 * hot.amount);
-    }
+    let hint = if hot.amount > 0.0 { INK } else { MUTED };
     let body = [left, top + 5.0, inner, 222.0];
     if note.is_empty() && !typing {
-        text(
-            "\u{E70F}",
+        glyphs(
+            &[0xE70F],
             &fonts.icon,
-            MUTED,
+            hint,
             [left, top + 9.0, left + 14.0, top + 25.0],
         );
         text(
             "Write something for this day",
             &fonts.date,
-            MUTED,
+            hint,
             [left + 20.0, top + 8.0, inner, top + 26.0],
         );
     } else if let Err(e) = paragraph(
@@ -686,7 +684,7 @@ pub fn draw(
     // footer: key hints while typing, otherwise the next holiday
     let footer = [left, 228.0, inner, 244.0];
     if typing {
-        text("Enter to save  ·  Esc to undo", &fonts.date, PINK, footer);
+        text("Enter to save  ·  Esc to undo", &fonts.date, MUTED, footer);
     } else if let Some(day) = next_holiday(&cells, selected) {
         let name = day.holiday.unwrap_or_default();
         let hot = fx::zone([CARD + 8.0, 227.0, right - CARD - 16.0, 18.0]);
@@ -719,7 +717,7 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
     let was_editing = editing();
     finish();
 
-    if inside(right - 108.0, 97.0, 20.0, 20.0) && !note_of(selected).is_empty() {
+    if inside(right - 34.0, 97.0, 20.0, 20.0) && !note_of(selected).is_empty() {
         save_note(selected, ""); // trash
     } else if away() && inside(grid_right - 108.0, HEAD, 52.0, 20.0) {
         VIEW.set(None);

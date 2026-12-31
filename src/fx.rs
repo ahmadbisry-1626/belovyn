@@ -213,7 +213,8 @@ pub fn wave_text(
 
     let factory = DW_FACTORY.with_borrow_mut(|slot| {
         if slot.is_none() {
-            *slot = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
+            *slot =
+                unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED) }.ok();
         }
         slot.clone()
     });
@@ -255,7 +256,9 @@ pub fn wave_text(
             }
             let total = size.widthIncludingTrailingWhitespace;
             // Arabic, Hindi, Thai and friends join their letters, so they stay whole
-            let join = !line.chars().all(|c| c < '\u{590}' || c >= '\u{2E80}');
+            let join = !line
+                .chars()
+                .all(|c| c < '\u{590}' || c >= '\u{2E80}' || c == '•');
             let mut letters = Vec::new();
             if !join {
                 let start_of = |at: usize| {

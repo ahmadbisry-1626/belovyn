@@ -4,6 +4,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    sync::Arc,
     time::Instant,
 };
 use windows::Win32::{
@@ -81,7 +82,7 @@ fn mix() -> f32 {
 struct Content {
     top: String,
     bottom: String,
-    image: Option<Vec<u8>>,
+    image: Option<Arc<Vec<u8>>>,
     alert: bool,
 }
 
@@ -95,11 +96,7 @@ fn content(with_image: bool) -> Option<Content> {
             let body = item.body.lines().next().unwrap_or_default();
             (item.title.to_string(), body.to_string())
         };
-        let image = item
-            .icon
-            .as_ref()
-            .filter(|_| with_image)
-            .map(|i| i.to_vec());
+        let image = item.icon.clone().filter(|_| with_image);
         return Some(Content {
             top,
             bottom,

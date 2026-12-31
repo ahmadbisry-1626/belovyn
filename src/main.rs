@@ -272,17 +272,10 @@ impl App {
         if let Err(e) = self.canvas.render(hwnd, &view) {
             eprintln!("render failed: {e}");
         }
-        if lyrics_view::animating()
-            || calendar::animating()
-            || (view.open > 0.0 && view.tab == 3 && shelf::animating())
-            || fx::animating()
-        {
-            // the wave keeps moving while music plays on the Media tab
-            let wave = view.open > 0.0
-                && view.tab == 1
-                && media::now().as_ref().is_some_and(|t| t.playing);
-            fx::keep_alive(hwnd, wave);
-        }
+        // the wave keeps moving while music plays on the Media tab
+        let wave =
+            view.open > 0.0 && view.tab == 1 && media::now().as_ref().is_some_and(|t| t.playing);
+        fx::keep_alive(hwnd, wave);
     }
 }
 
@@ -376,6 +369,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 let _ = GetCursorPos(&mut cursor);
             }
             if unsafe { WindowFromPoint(cursor) } == hwnd {
+                media_page::release(); // dragged off the island: keep that spot
                 return;
             }
             system::stop_hover(hwnd);
@@ -422,7 +416,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f32::from(lp.0 as i16) / scale,
                     f32::from((lp.0 >> 16) as i16) / scale,
                 );
-                if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
+                if media_page::release() {
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
                     // shrink to the notch before settings takes over
                     system::stop_hover(hwnd);
                     app.set_hover(hwnd, None);

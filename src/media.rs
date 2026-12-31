@@ -1,6 +1,6 @@
 use std::{
     sync::{
-        Mutex, MutexGuard, OnceLock,
+        Arc, Mutex, MutexGuard, OnceLock,
         atomic::{AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
@@ -36,20 +36,33 @@ pub struct Track {
     pub duration_ms: u64,
     position_ms: u64,
     read_at: Instant,
-    pub art: Option<Vec<u8>>, // premultiplied BGRA, ART x ART
-    pub art_id: u64,          // 0 = no art, changes only when a new cover is decoded
-    pub tint: u32,            // accent color picked from the cover
+    pub art: Option<Arc<Vec<u8>>>,
+    pub art_id: u64, // 0 = no art, changes only when a new cover is decoded
+    pub tint: u32,   // accent color picked from the cover
 }
 
 impl Track {
-    // Windows only reports position now and then, so count forward
     pub fn position(&self) -> u64 {
-        let passed = if self.playing {
-            self.read_at.elapsed().as_millis() as u64
-        } else {
-            0
+        let passed = |since: Instant| {
+            if self.playing {
+                since.elapsed().as_millis() as u64
+            } else {
+                0
+            }
         };
-        (self.position_ms + passed).min(self.duration_ms)
+        let reported = (self.position_ms + passed(self.read_at)).min(self.duration_ms);
+        // ignore the player's old spot right after a seek
+        match *seeking() {
+            Some((target, at)) if at.elapsed() < SEEK_HOLD => {
+                let expected = (target + passed(at)).min(self.duration_ms);
+                if reported.abs_diff(expected) > 1000 {
+                    expected
+                } else {
+                    reported
+                }
+            }
+            _ => reported,
+        }
     }
 }
 
@@ -70,12 +83,23 @@ enum Msg {
 static NOW: Mutex<Option<Track>> = Mutex::new(None);
 static SENDER: OnceLock<Sender<Msg>> = OnceLock::new();
 static ART_ID: AtomicU64 = AtomicU64::new(1);
+// where we asked the player to go, and when
+static SEEKING: Mutex<Option<(u64, Instant)>> = Mutex::new(None);
+const SEEK_HOLD: Duration = Duration::from_secs(2);
+
+fn seeking() -> MutexGuard<'static, Option<(u64, Instant)>> {
+    SEEKING.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 pub fn now() -> MutexGuard<'static, Option<Track>> {
     NOW.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 pub fn send(control: Control) {
+    *seeking() = match control {
+        Control::Seek(ms) => Some((ms, Instant::now())),
+        _ => None, // play, pause or skip: trust the player again
+    };
     if let Some(tx) = SENDER.get() {
         let _ = tx.send(Msg::Control(control));
     }
@@ -245,7 +269,9 @@ pub fn start(hwnd: HWND) {
         loop {
             if rebind {
                 binding = manager.GetCurrentSession().and_then(|s| bind(s, &tx)).ok();
-                let app = binding.as_ref().and_then(|b| b.session.SourceAppUserModelId().ok());
+                let app = binding
+                    .as_ref()
+                    .and_then(|b| b.session.SourceAppUserModelId().ok());
                 crate::volume::follow(app.map(|id| id.to_string()).unwrap_or_default());
             }
 
@@ -255,14 +281,17 @@ pub fn start(hwnd: HWND) {
                     .as_ref()
                     .filter(|old| old.title == track.title && old.artist == track.artist)
                     .map(|old| (old.art.clone(), old.art_id));
+                if cached.is_none() {
+                    *seeking() = None; // new song
+                }
                 if let Some((Some(art), id)) = cached {
                     track.art = Some(art);
                     track.art_id = id;
                 } else if let Ok(art) = read_art(&b.session) {
                     track.art_id = ART_ID.fetch_add(1, Ordering::Relaxed);
-                    track.art = Some(art);
+                    track.art = Some(Arc::new(art));
                 }
-                track.tint = track.art.as_deref().map_or(DEFAULT_TINT, tint);
+                track.tint = track.art.as_deref().map_or(DEFAULT_TINT, |a| tint(a));
             }
             *now() = track;
             crate::lyrics::request(window);

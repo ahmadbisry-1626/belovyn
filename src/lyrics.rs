@@ -16,6 +16,7 @@ use windows::{
 };
 
 const LEAD_MS: u64 = 250; // highlight a touch early
+const DOTS: &str = "• • •"; // intro and instrumental breaks
 
 type Lines = Vec<(u64, String)>;
 
@@ -170,7 +171,7 @@ fn parse(lrc: &str) -> Lines {
             continue;
         };
         let text = match text.trim() {
-            "" => "♪",
+            "" | "♪" => DOTS,
             t => t,
         };
         lines.push((min * 60_000 + (sec * 1000.0) as u64, text.to_string()));
@@ -189,7 +190,7 @@ pub fn line(track: &Track) -> Option<String> {
     let next = song.lines.partition_point(|l| l.0 <= position);
     Some(match next.checked_sub(1) {
         Some(i) => song.lines[i].1.clone(),
-        None => "♪".to_string(),
+        None => DOTS.to_string(),
     })
 }
 // Every line with its start time, plus the one being sung (None if no lyrics)
@@ -207,13 +208,22 @@ pub fn with<R>(track: &Track, f: impl FnOnce(&[(u64, String)], Option<usize>) ->
 // The lyrics only time whole lines, so the pace inside a line is estimated.
 pub fn sung(track: &Track) -> f32 {
     with(track, |lines, current| {
-        let Some(i) = current else { return 1.0 };
+        let position = track.position() + LEAD_MS;
+        // the range where the three dots go from unlit to all lit
+        let dots =
+            |passed: u64, length: u64| 0.3 + 0.35 * (passed as f32 / length.max(1) as f32).min(1.0);
+        let Some(i) = current else {
+            return dots(position, lines[0].0);
+        };
         let (start, text) = &lines[i];
         let gap = lines.get(i + 1).map_or(u64::MAX, |next| next.0 - start);
+        let passed = position.saturating_sub(*start);
+        if text == DOTS {
+            return dots(passed, gap);
+        }
         // about 140 ms a letter, but always done before the next line
         let guess = text.chars().count() as u64 * 140 + 500;
         let length = guess.min(gap.saturating_mul(9) / 10).max(1);
-        let passed = (track.position() + LEAD_MS).saturating_sub(*start);
         (passed as f32 / length as f32).min(1.0)
     })
     .unwrap_or(1.0)

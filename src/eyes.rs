@@ -335,7 +335,12 @@ pub fn tick(hwnd: HWND, open: bool) -> bool {
             | Mood::Welcome
     );
     let (ex, ey) = EYE.get().0;
-    let chasing = prefs::read(|p| p.eyes) == 0 && (x - ex).hypot(y - ey) > 0.01;
+    let (gx, gy) = if mood == Mood::Tired {
+        (0.0, 0.8)
+    } else {
+        (x, y)
+    };
+    let chasing = prefs::read(|p| p.eyes) == 0 && (gx - ex).hypot(gy - ey) > 0.01;
     changed || blinking || chasing || alive || lively
 }
 
