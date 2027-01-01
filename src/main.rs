@@ -799,6 +799,7 @@ fn main() -> Result<()> {
         notifs::start(hwnd);
         screentime::start(hwnd);
         screen_page::start(hwnd);
+        sysmon::sample_quick();
 
         settings::start(hwnd);
         system::watch_fullscreen(hwnd);

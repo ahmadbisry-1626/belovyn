@@ -25,8 +25,8 @@ const HIST_LEN: usize = 16;
 
 struct Monitor {
     system: System,
-    networks: Networks,
-    disks: Disks,
+    networks: Option<Networks>,
+    disks: Option<Disks>,
     read_at: Instant,
     down: f64, // bytes per second
     up: f64,
@@ -39,8 +39,8 @@ thread_local!(static MONITOR: RefCell<Option<Monitor>> = const { RefCell::new(No
 fn init_monitor() -> Monitor {
     Monitor {
         system: System::new(),
-        networks: Networks::new_with_refreshed_list(),
-        disks: Disks::new_with_refreshed_list(),
+        networks: None,
+        disks: None,
         read_at: Instant::now(),
         down: 0.0,
         up: 0.0,
@@ -59,16 +59,19 @@ pub fn sample() {
         let m = slot.get_or_insert_with(init_monitor);
         m.system.refresh_cpu_usage();
         m.system.refresh_memory();
-        m.networks.refresh(true);
-        m.disks.refresh(true);
 
         let cpu = m.system.global_cpu_usage();
         push_cpu(m, cpu);
 
+        let disks = m.disks.get_or_insert_with(Disks::new_with_refreshed_list);
+        disks.refresh(true);
+
         let seconds = m.read_at.elapsed().as_secs_f64().max(0.5);
         m.read_at = Instant::now();
-        m.down = m.networks.values().map(|n| n.received()).sum::<u64>() as f64 / seconds;
-        m.up = m.networks.values().map(|n| n.transmitted()).sum::<u64>() as f64 / seconds;
+        let networks = m.networks.get_or_insert_with(Networks::new_with_refreshed_list);
+        networks.refresh(true);
+        m.down = networks.values().map(|n| n.received()).sum::<u64>() as f64 / seconds;
+        m.up = networks.values().map(|n| n.transmitted()).sum::<u64>() as f64 / seconds;
     });
 }
 
@@ -256,11 +259,11 @@ pub fn draw(
         draw_text("\u{2191}", &fonts.tile_title, ACCENT_NET, [ntx, by + 31.0, ntx + 14.0, by + 50.0]);
         draw_text(&speed(m.up), &fonts.tile_title, INK_MAIN, [ntx + 14.0, by + 31.0, ntr, by + 50.0]);
 
-        // --- 4. STORAGE CARD (kanan bawah kanan) ---
+                // --- 4. STORAGE CARD (kanan bawah kanan) ---
                 let sx = rx + half_w + GAP;
-                let disk_count = m.disks.len().min(2);
-                let first_part = m
-                    .disks
+                let disks_slice: &[sysinfo::Disk] = m.disks.as_deref().unwrap_or(&[]);
+                let disk_count = disks_slice.len().min(2);
+                let first_part = disks_slice
                     .first()
                     .map(|d| {
                         let total = d.total_space().max(1);
@@ -274,7 +277,7 @@ pub fn draw(
                     draw_badge(sx + 11.0, by + (row_h - 28.0) / 2.0, 28.0, disk_accent, "\u{EDA2}");
                     let stx = sx + 47.0;
                     let str_r = sx + half_w - 10.0;
-                    if let Some(disk) = m.disks.first() {
+                    if let Some(disk) = disks_slice.first() {
                         let total = disk.total_space().max(1);
                         let free = disk.available_space();
                         let used = total.saturating_sub(free);
@@ -306,7 +309,7 @@ pub fn draw(
                         draw_text("No disk", &fonts.tile_sub, INK_SUB, [stx, by + 20.0, str_r, by + 40.0]);
                     }
                 } else {
-                    for (i, disk) in m.disks.iter().take(2).enumerate() {
+                    for (i, disk) in disks_slice.iter().take(2).enumerate() {
                         let row_y = by + 10.0 + i as f32 * 23.0;
                         let total = disk.total_space().max(1);
                         let free = disk.available_space();
