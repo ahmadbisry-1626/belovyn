@@ -156,31 +156,56 @@ fn registered_icon(app_id: &str) -> Option<String> {
         .ok()
 }
 
-// Windows downscales this well, and it stays close to the size on screen
-const ICON_PX: usize = 64;
+// Close to the size on screen, so drawing it barely has to rescale
+const ICON_PX: usize = 48;
 
 // The Windows shell icon as ICON_PX squared. It wants its own single-threaded COM.
 fn shell_icon(path: String) -> Option<Vec<u8>> {
     let worker = thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let icon = load_icon_sized(&path, ICON_PX as i32).ok();
+        // ask for a big one and shrink it ourselves, for smooth edges
+        let icon = load_icon_sized(&path, 256).ok();
         CoUninitialize();
         icon
     });
-    let icon = worker.join().ok()??;
-    let (w, h, art) = (icon.width as usize, icon.height as usize, ICON_PX);
+    let mut icon = worker.join().ok()??;
+    let (w, h) = (icon.width as usize, icon.height as usize);
     if w == 0 || h == 0 {
         return None;
     }
-    if w == art && h == art {
-        return Some(icon.pixels);
+
+    // Direct2D wants premultiplied alpha, and some icons come without it
+    if icon
+        .pixels
+        .chunks_exact(4)
+        .any(|p| p[..3].iter().any(|&c| c > p[3]))
+    {
+        for p in icon.pixels.chunks_exact_mut(4) {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = (u32::from(*c) * a / 255) as u8;
+            }
+        }
     }
-    // stretch or shrink to the size the drawing code expects
-    let mut pixels = Vec::with_capacity(art * art * 4);
-    for y in 0..art {
-        for x in 0..art {
-            let at = (y * h / art * w + x * w / art) * 4;
-            pixels.extend_from_slice(&icon.pixels[at..at + 4]);
+
+    // each new pixel is the average of the block it covers
+    let mut pixels = Vec::with_capacity(ICON_PX * ICON_PX * 4);
+    for y in 0..ICON_PX {
+        let top = y * h / ICON_PX;
+        let bottom = ((y + 1) * h / ICON_PX).max(top + 1);
+        for x in 0..ICON_PX {
+            let left = x * w / ICON_PX;
+            let right = ((x + 1) * w / ICON_PX).max(left + 1);
+            let mut sum = [0u32; 4];
+            for row in top..bottom {
+                for p in icon.pixels[(row * w + left) * 4..(row * w + right) * 4].chunks_exact(4) {
+                    for (total, &c) in sum.iter_mut().zip(p) {
+                        *total += u32::from(c);
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            pixels.extend(sum.map(|total| (total / count) as u8));
         }
     }
     Some(pixels)
