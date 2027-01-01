@@ -34,6 +34,10 @@ pub fn with<R>(f: impl FnOnce(&Gpu) -> R) -> Option<R> {
     SHARED.with_borrow(|slot| slot.as_ref()?.as_ref().map(f))
 }
 
+pub fn close() {
+    SHARED.take();
+}
+
 fn query_info<T>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, out: &mut T) -> bool {
     let mut info = D3DKMT_QUERYADAPTERINFO {
         hAdapter: adapter,
@@ -44,7 +48,7 @@ fn query_info<T>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, out: &mut T) -> bo
     unsafe { D3DKMTQueryAdapterInfo(&mut info) }.is_ok()
 }
 
-fn close(adapter: u32) {
+fn close_adapter(adapter: u32) {
     let info = D3DKMT_CLOSEADAPTER { hAdapter: adapter };
     let _ = unsafe { D3DKMTCloseAdapter(&info) };
 }
@@ -77,7 +81,7 @@ fn pick_adapter() -> Option<(u32, String, String)> {
         let real = !name.is_empty() && !name.contains("Basic Render");
         if real && (best.is_none() || (has_temp && !best_has_temp)) {
             if let Some(old) = best.take() {
-                close(old.0);
+                close_adapter(old.0);
             }
             let luid = format!(
                 "luid_0x{:08x}_0x{:08x}",
@@ -86,7 +90,7 @@ fn pick_adapter() -> Option<(u32, String, String)> {
             best = Some((a.hAdapter, luid, name));
             best_has_temp = has_temp;
         } else {
-            close(a.hAdapter);
+            close_adapter(a.hAdapter);
         }
     }
     best
@@ -173,6 +177,6 @@ impl Drop for Gpu {
         if !self.query.0.is_null() {
             unsafe { PdhCloseQuery(self.query) };
         }
-        close(self.adapter);
+        close_adapter(self.adapter);
     }
 }

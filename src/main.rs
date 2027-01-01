@@ -158,6 +158,9 @@ impl App {
         timers::finish();
         notes::finish();
         todo::finish();
+        if tab != 0 {
+            sysmon::close();
+        }
         self.tab = tab;
         self.pill.go(ui::slot(tab) as f32);
         notif_page::settle();
@@ -200,6 +203,8 @@ impl App {
             }
             notes::finish();
             todo::finish();
+            sysmon::close();
+            gpu::close();
         }
         self.open.go(to);
         animate(hwnd);
