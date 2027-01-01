@@ -6,7 +6,10 @@ use windows::Win32::{
     Graphics::Gdi::*,
     UI::{Shell::*, WindowsAndMessaging::*},
 };
-use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+use winreg::{
+    RegKey,
+    enums::{HKEY_CURRENT_USER, KEY_SET_VALUE},
+};
 
 pub const HOVER: usize = 8; // timer id
 pub const LOOK: usize = 9; // timer id
@@ -14,6 +17,7 @@ pub const LOOK: usize = 9; // timer id
 const GLANCES: [(u32, f32); 4] = [(1620, -2.0), (1980, 0.0), (1620, 2.0), (3780, 0.0)];
 pub const WM_APPBAR: u32 = WM_APP + 23;
 const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
+const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
 thread_local! {
     static HIDDEN: Cell<bool> = const { Cell::new(false) }; // by the user
@@ -140,18 +144,43 @@ pub fn screen_rect() -> RECT {
     })
 }
 
+// The command Windows runs at sign in: this exe, quoted
+fn run_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(format!("\"{}\"", exe.display()))
+}
+
+// On only if Windows would really start this exe
 pub fn autostart() -> bool {
-    let run = RegKey::predef(HKEY_CURRENT_USER).open_subkey(RUN);
-    run.is_ok_and(|k| k.get_value::<String, _>("Belovyn").is_ok())
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let registered = user
+        .open_subkey(RUN)
+        .and_then(|k| k.get_value::<String, _>("Belovyn"));
+    // Task Manager's "Disable" sets the lowest bit of the first byte
+    let disabled = user
+        .open_subkey(APPROVED)
+        .and_then(|k| k.get_raw_value("Belovyn"))
+        .is_ok_and(|v| v.bytes.first().is_some_and(|b| b & 1 == 1));
+
+    !disabled
+        && registered
+            .ok()
+            .zip(run_command())
+            .is_some_and(|(saved, now)| saved.eq_ignore_ascii_case(&now))
 }
 
 pub fn set_autostart(on: bool) {
-    let Ok((run, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(RUN) else {
+    let user = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok((run, _)) = user.create_subkey(RUN) else {
         return;
     };
     if !on {
         let _ = run.delete_value("Belovyn");
-    } else if let Ok(exe) = std::env::current_exe() {
-        let _ = run.set_value("Belovyn", &format!("\"{}\"", exe.display()));
+    } else if let Some(command) = run_command() {
+        let _ = run.set_value("Belovyn", &command);
+        // clear the "disabled" mark Task Manager may have left
+        if let Ok(key) = user.open_subkey_with_flags(APPROVED, KEY_SET_VALUE) {
+            let _ = key.delete_value("Belovyn");
+        }
     }
 }

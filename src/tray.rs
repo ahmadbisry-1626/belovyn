@@ -1,13 +1,15 @@
+use std::sync::OnceLock;
 use windows::{
     Win32::{
         Foundation::*,
         System::LibraryLoader::GetModuleHandleW,
         UI::{Shell::*, WindowsAndMessaging::*},
     },
-    core::{PCWSTR, Result, w},
+    core::{PCWSTR, w},
 };
 
 pub const WM_TRAY: u32 = WM_APP + 1;
+pub const RETRY: usize = 0x7A41; // timer id
 
 pub enum Action {
     Toggle,
@@ -33,7 +35,13 @@ pub fn app_icon() -> HICON {
     }
 }
 
-pub fn add(hwnd: HWND) -> Result<()> {
+// Sent by Windows when the taskbar is (re)created, which drops every tray icon
+pub fn taskbar_created() -> u32 {
+    static ID: OnceLock<u32> = OnceLock::new();
+    *ID.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+pub fn add(hwnd: HWND) {
     let mut icon = data(hwnd);
     icon.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     icon.uCallbackMessage = WM_TRAY;
@@ -41,7 +49,15 @@ pub fn add(hwnd: HWND) -> Result<()> {
     for (to, from) in icon.szTip.iter_mut().zip("Belovyn".encode_utf16()) {
         *to = from;
     }
-    unsafe { Shell_NotifyIconW(NIM_ADD, &icon).ok() }
+    unsafe {
+        let added = Shell_NotifyIconW(NIM_MODIFY, &icon).as_bool()
+            || Shell_NotifyIconW(NIM_ADD, &icon).as_bool();
+        if added {
+            let _ = KillTimer(Some(hwnd), RETRY);
+        } else {
+            SetTimer(Some(hwnd), RETRY, 3000, None);
+        }
+    }
 }
 
 pub fn remove(hwnd: HWND) {

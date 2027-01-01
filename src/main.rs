@@ -42,7 +42,7 @@ use windows::{
             Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*,
         },
     },
-    core::{Result, w},
+    core::{PCWSTR, Result, w},
 };
 
 const FRAME: usize = 1;
@@ -710,6 +710,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.render(hwnd);
         }),
         system::WM_APPBAR => system::appbar_event(hwnd, wp, lp),
+        WM_TIMER if wp.0 == tray::RETRY => tray::add(hwnd),
+        _ if msg == tray::taskbar_created() => tray::add(hwnd),
         tray::WM_TRAY => match tray::on_event(hwnd, lp) {
             Some(tray::Action::Toggle) => system::toggle(hwnd),
             Some(tray::Action::Settings) => settings::open(),
@@ -746,6 +748,9 @@ unsafe extern "system" fn on_console_close(_: u32) -> windows::core::BOOL {
 fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if FindWindowW(w!("Belovyn"), PCWSTR::null()).is_ok() {
+            return Ok(());
+        }
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -804,7 +809,7 @@ fn main() -> Result<()> {
         settings::start(hwnd);
         system::watch_fullscreen(hwnd);
         system::apply(hwnd);
-        tray::add(hwnd)?;
+        tray::add(hwnd);
         // Ctrl+Alt+B. Fails quietly if another app owns it.
         let _ = RegisterHotKey(Some(hwnd), HOTKEY, MOD_CONTROL | MOD_ALT, u32::from(b'B'));
 
