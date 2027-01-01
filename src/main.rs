@@ -266,6 +266,9 @@ impl App {
     }
 
     fn render(&mut self, hwnd: HWND) {
+        if system::screen_off() {
+            return;
+        }
         let eye = self.blink.map_or(1.0, |b| {
             eyes::blink_curve(b.elapsed().as_secs_f32() * 1000.0 / BLINK_MS)
         });
@@ -710,6 +713,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             app.render(hwnd);
         }),
         system::WM_APPBAR => system::appbar_event(hwnd, wp, lp),
+        WM_POWERBROADCAST => {
+            if system::display_event(wp, lp) {
+                with_app(|app| app.render(hwnd));
+            }
+            return LRESULT(1);
+        }
         WM_TIMER if wp.0 == tray::RETRY => tray::add(hwnd),
         _ if msg == tray::taskbar_created() => tray::add(hwnd),
         tray::WM_TRAY => match tray::on_event(hwnd, lp) {
@@ -808,6 +817,7 @@ fn main() -> Result<()> {
 
         settings::start(hwnd);
         system::watch_fullscreen(hwnd);
+        system::watch_display(hwnd);
         system::apply(hwnd);
         tray::add(hwnd);
         // Ctrl+Alt+B. Fails quietly if another app owns it.

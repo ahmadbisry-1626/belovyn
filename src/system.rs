@@ -4,6 +4,7 @@ use std::cell::Cell;
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
+    System::{Power::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
 use winreg::{
@@ -24,6 +25,36 @@ thread_local! {
     static FULLSCREEN: Cell<bool> = const { Cell::new(false) };
     static WAITING: Cell<bool> = const { Cell::new(false) }; // hover delay running
     static GLANCE: Cell<usize> = const { Cell::new(0) };
+    static SCREEN_OFF: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn screen_off() -> bool {
+    SCREEN_OFF.get()
+}
+
+// Asks Windows to tell us when the display turns off or on
+pub fn watch_display(hwnd: HWND) {
+    unsafe {
+        let _ = RegisterPowerSettingNotification(
+            HANDLE(hwnd.0),
+            &GUID_CONSOLE_DISPLAY_STATE,
+            DEVICE_NOTIFY_WINDOW_HANDLE,
+        );
+    }
+}
+
+// True when the display is on, so the island should redraw
+pub fn display_event(wp: WPARAM, lp: LPARAM) -> bool {
+    if wp.0 as u32 != PBT_POWERSETTINGCHANGE {
+        return false;
+    }
+    let setting = unsafe { &*(lp.0 as *const POWERBROADCAST_SETTING) };
+    if setting.PowerSetting != GUID_CONSOLE_DISPLAY_STATE {
+        return false;
+    }
+    // 0 = off, 1 = on, 2 = dimmed
+    SCREEN_OFF.set(setting.Data[0] == 0);
+    !SCREEN_OFF.get()
 }
 
 // Shows or hides the island, and runs the blink timer only while it's visible
