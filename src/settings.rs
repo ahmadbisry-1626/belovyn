@@ -473,6 +473,10 @@ fn inside([x, y, w, h]: [f32; 4], (px, py): (f32, f32)) -> bool {
     (x..x + w).contains(&px) && (y..y + h).contains(&py)
 }
 
+fn has_update() -> bool {
+    matches!(update::status(), update::Status::Available { .. })
+}
+
 fn draw(p: &Painter) {
     let (target, brush, fonts) = (&p.target, &p.brush, &p.fonts);
     let fade = Cell::new(1.0);
@@ -537,6 +541,7 @@ fn draw(p: &Painter) {
     // sidebar: the pill glides to the current page
     let pill = anim(2, nav_rect(page)[1]);
     fill([12.0, pill, SIDE - 24.0, 38.0], 12.0, ACCENT, 0.16);
+    let new_version = has_update();
     for i in 0..=PAGES.len() {
         let rect = nav_rect(i);
         let [x, y, w, h] = rect;
@@ -551,6 +556,14 @@ fn draw(p: &Painter) {
         text(glyph, &fonts.icon, color, [x + 14.0 + nudge, y, 18.0, h]);
         let ink = if i == page || hover > 0.5 { INK } else { MUTED };
         text(label, &fonts.label, ink, [x + 42.0 + nudge, y, w - 44.0, h]);
+        if label == "About" && new_version {
+            fill(
+                [x + w - 20.0, y + h / 2.0 - 4.0, 8.0, 8.0],
+                4.0,
+                ACCENT,
+                1.0,
+            );
+        }
     }
 
     // window buttons
@@ -618,6 +631,11 @@ fn draw(p: &Painter) {
             if i > 0 {
                 fill([CARD_X + 18.0, y, CARD_W - 36.0, 1.0], 0.0, 0xFFFFFF, 0.05);
             }
+            let highlight = new_version && row.title == "Updates";
+            if highlight {
+                let tint = [CARD_X + 4.0, y + 4.0, CARD_W - 8.0, ROW - 8.0];
+                fill(tint, 14.0, ACCENT, 0.1);
+            }
             text(
                 &row.title,
                 &fonts.label,
@@ -627,7 +645,7 @@ fn draw(p: &Painter) {
             text(
                 &row.hint,
                 &fonts.date,
-                MUTED,
+                if highlight { ACCENT } else { MUTED },
                 [CARD_X + 18.0, y + 31.0, 270.0, 16.0],
             );
 
@@ -677,8 +695,13 @@ fn draw(p: &Painter) {
                     };
                     let grow = hot * 1.5;
                     let big = [x - grow, cy - grow, w + grow * 2.0, h + grow * 2.0];
-                    fill(big, big[3] / 2.0, base, 0.1 + 0.14 * hot);
-                    text(label, &fonts.body, ink, rect);
+                    if highlight {
+                        fill(big, big[3] / 2.0, ACCENT, 0.85 + 0.15 * hot);
+                        text(label, &fonts.body, BG, rect);
+                    } else {
+                        fill(big, big[3] / 2.0, base, 0.1 + 0.14 * hot);
+                        text(label, &fonts.body, ink, rect);
+                    }
                 }
                 Control::Label(label) => {
                     if !label.is_empty() {
@@ -1025,6 +1048,12 @@ pub fn open() {
             eprintln!("settings failed: {e}");
             return;
         }
+    }
+    if matches!(
+        update::status(),
+        update::Status::Idle | update::Status::Current | update::Status::Failed
+    ) {
+        update::check();
     }
     let window = HWND(WINDOW.get() as *mut _);
     render(window);
