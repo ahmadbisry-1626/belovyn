@@ -1,82 +1,95 @@
+<div align="center">
+
+<img width="256" height="256" alt="icon" src="https://github.com/user-attachments/assets/0c98574b-4072-4580-903b-e90f1eab40af" />
+
 # Belovyn
 
-A dynamic island for Windows. It sits at the top of your screen as a small notch with a pair of eyes, and opens on hover into tools, music, notifications, files, screen time, calendar and weather.
+**A dynamic island for Windows, with a pair of eyes that live in it.**
 
-Fully native: Rust, Win32 and Direct2D. No WebView, no account, no telemetry.
+Music, notifications, files, tools and more, one hover away.
 
-<!-- Add screenshots or a short GIF here: collapsed notch, Media tab, eyes reacting -->
+<a href="https://github.com/ahmadbisry-1626/belovyn/releases/latest">
+  <img src="https://img.shields.io/badge/Download_for_Windows-7C5CBF?style=for-the-badge" alt="Download for Windows">
+</a>
+
+<br><br>
+
+![Latest release](https://img.shields.io/github/v/release/ahmadbisry-1626/belovyn?color=7C5CBF)
+![Platform](https://img.shields.io/badge/Windows-10_%7C_11-7C5CBF)
+![Built with Rust](https://img.shields.io/badge/built_with-Rust-7C5CBF)
+
+<img width="480" height="270" alt="2027-01-01 13-38-38_1" src="https://github.com/user-attachments/assets/9bc4cf66-372c-4a40-a071-b9a9c670a99e" />
+
+</div>
+
+## Why Belovyn
+
+- **Fully native:** Rust, Win32 and Direct2D, with no WebView
+- **Private:** no account, analytics or telemetry
+- **Alive:** the eyes follow your cursor and react to what you do
+
+## The eyes
+
+<img width="480" height="270" alt="2027-01-01 13-38-38_2" src="https://github.com/user-attachments/assets/63cff937-2a06-4690-8fab-9202ca945659" />
+
+- Bop along to music, perk up at notifications and wink when you copy
+- Watch you type, and worry when you delete a lot
+- Get hungry when you drag files over them, then gulp them down
+- React to the charger, low battery and finished timers
+- Fall asleep when you're away and welcome you back
+
+Choose **Lively**, **Calm** or **Still** in Settings.
 
 ## Features
 
-### The eyes
-They follow your cursor, blink, and react to what you're doing:
+### Media
+Controls any player that reports to Windows, with album art, seeking, volume, matching colors and synced lyrics.
 
-- Bop along to music, perk up at notifications, wink when you copy something
-- Watch you type, and worry when you delete a lot
-- Get hungry when you drag files over them, then gulp them down
-- React to plugging in the charger, low battery and a finished timer
-- Fall asleep when you're away, and welcome you back
+<img width="722" height="327" alt="Screenshot 2027-01-01 155202" src="https://github.com/user-attachments/assets/d4bc8867-c334-459f-a263-9e03c20db732" />
+<img width="712" height="321" alt="Screenshot 2027-01-01 154933" src="https://github.com/user-attachments/assets/e6aeec5c-c289-4936-aa54-404b44d36aa1" />
 
-Pick **Lively**, **Calm** or **Still** in Settings.
-
-### Notch
-- Shows the current lyric or song title while music plays
-- Shows new notifications, running timers and the stopwatch
-- Sits flush with the screen edge or floats below it
 
 ### Tools
-- System monitor: CPU, memory, network and storage
-- Clipboard history for text, links, code and images
-- Notes with search and undo
-- Timer and stopwatch with laps
-- Calculator, basic and scientific
-- Eyedropper with a magnifier (`Tab` changes the color format)
-- Draw on screen, across all monitors
+System monitor, clipboard history, notes, timer and stopwatch, calculator, eyedropper and screen drawing across all monitors.
 
-### Media
-- Controls for any player that reports to Windows (Spotify, browsers and more)
-- Album art, seeking and volume, with colors matched to the cover
-- Synced lyrics, click a line to jump there
+<img width="720" height="330" alt="Screenshot 2027-01-01 155254" src="https://github.com/user-attachments/assets/af8e48d6-2631-4573-bd6f-fa73e7faf693" />
+<img width="716" height="437" alt="Screenshot 2027-01-01 155307" src="https://github.com/user-attachments/assets/376c7a49-f491-4259-af37-2382303fdf2c" />
+<img width="727" height="440" alt="Screenshot 2027-01-01 155354" src="https://github.com/user-attachments/assets/acb1342d-7885-419f-b854-a93ce14b68a9" />
+<img width="722" height="325" alt="Screenshot 2027-01-01 155407" src="https://github.com/user-attachments/assets/aaf2dfe5-8345-410e-8e4b-053121848e04" />
+<img width="718" height="327" alt="Screenshot 2027-01-01 155420" src="https://github.com/user-attachments/assets/fd6050e6-f39e-422c-ae34-c46607b904e8" />
+
 
 ### Alerts
-- Your Windows notifications inside the island, stacked by app
-- Optionally hide the native Windows popups
-- Privacy mode and per-app mute
+Windows notifications stacked by app, with privacy mode, per-app mute and an option to hide native popups.
+
+<img width="263" height="67" alt="Screenshot 2027-01-01 155809" src="https://github.com/user-attachments/assets/fa37f32f-838e-4977-890c-3307592fd059" />
 
 ### Shelf
-- Drag files or folders onto the island to pin them
-- Open them or show them in Explorer later
+Drag files or folders onto the island to pin them, then open them or show them in Explorer later.
 
-### Screen time
-- Time spent per app for today, the last 7 days or the month
-- Month heatmap, click a day for its details
+<img width="902" height="325" alt="Screenshot 2027-01-01 155933" src="https://github.com/user-attachments/assets/3b14e415-5b9d-4ddd-9e22-23100671e5fe" />
 
-### Calendar
-- Month view with Indonesian national holidays, computed offline
-- A note for any date, typed right on the island
 
-### Weather
-- Current conditions, the next hours and 5 days
-- City search or rough automatic location, °C or °F
+### Calendar and To-do
+A month view with Indonesian national holidays and date notes. Type tasks like `Pay rent friday` or `Call mom today 2pm`, and timed tasks remind you before they're due.
 
-## Requirements
+<img width="727" height="440" alt="Screenshot 2027-01-01 160203" src="https://github.com/user-attachments/assets/07e55de0-2b19-451d-9573-8d28bd7b9959" />
+<img width="896" height="327" alt="Screenshot 2027-01-01 160256" src="https://github.com/user-attachments/assets/2530d0e8-e24c-48ea-92d0-eaacae86885d" />
 
-- Windows 10 or 11
+### Weather and Screen time
+Current, hourly and 5-day forecasts, plus time spent per app by day, week or month.
 
-## Build from source
+<img width="897" height="325" alt="Screenshot 2027-01-01 160333" src="https://github.com/user-attachments/assets/64a404b2-76b8-464c-953d-7a8309f46875" />
+<img width="902" height="435" alt="Screenshot 2027-01-01 160401" src="https://github.com/user-attachments/assets/12d78c39-4b6a-481e-aebd-6d836711b833" />
 
-You need:
 
-- [Rust](https://rustup.rs) 1.88 or newer
-- Visual Studio Build Tools with **Desktop development with C++** (includes the Windows SDK)
+## Installation
 
-```bash
-git clone -b native-prototype https://github.com/ahmadbisry-1626/belovyn
-cd belovyn
-cargo build --release
-```
+1. Download the `.msi` from the [latest release](https://github.com/ahmadbisry-1626/belovyn/releases/latest).
+2. Run it. If SmartScreen appears, click **More info**, then **Run anyway** (the installer isn't code signed yet).
+3. Open **Belovyn** from the Start menu.
 
-The app is a single file: `target/release/belovyn.exe`. For development, use `cargo run`.
+Updates are available in **Settings > About**.
 
 ## Usage
 
@@ -84,13 +97,14 @@ The app is a single file: `target/release/belovyn.exe`. For development, use `ca
 | --- | --- |
 | Open the island | Hover over the notch |
 | Show or hide | `Ctrl` + `Alt` + `B` |
-| Settings | Gear icon, or the tray menu |
+| Settings | Gear icon or tray menu |
 | Change volume | Scroll on the Media tab |
 | Quit | Right-click the tray icon |
 
-### Drawing shortcuts
+<details>
+<summary><b>Drawing shortcuts</b></summary>
 
-| Key | Tool |
+| Key | Action |
 | --- | --- |
 | `P` / `H` / `E` | Pen / Highlighter / Eraser |
 | `L` / `A` | Line / Arrow |
@@ -100,46 +114,62 @@ The app is a single file: `target/release/belovyn.exe`. For development, use `ca
 | `Ctrl+Z` / `Ctrl+Y` | Undo / Redo |
 | `Esc` | Close |
 
-## Privacy
+</details>
 
-Belovyn has no accounts, analytics or telemetry.
+## Privacy
 
 ### Stored on your PC
 
-Stored unencrypted:
+Data is stored unencrypted.
 
 | Data | Location |
 | --- | --- |
-| Notes, clipboard history, shelf, screen time | `%APPDATA%\Belovyn` |
+| Notes, clipboard history, shelf, screen time, to-do | `%APPDATA%\Belovyn` |
 | Settings, weather city, calendar notes | `HKCU\Software\Belovyn` |
 
-Notification text is kept in memory only. Clipboard content that apps mark as private is skipped, and clipboard history can be turned off.
+Notification text stays in memory only. Clipboard content marked private by apps is skipped, and clipboard history can be turned off.
 
 ### Network requests
 
 | Service | Used for | Receives |
 | --- | --- | --- |
 | `api.open-meteo.com` | Forecast | Coordinates |
-| `geocoding-api.open-meteo.com` | City search | Your search text |
-| `ipwho.is` | Automatic location, only if no city is picked | Your IP address |
+| `geocoding-api.open-meteo.com` | City search | Search text |
+| `ipwho.is` | Automatic location, if no city is picked | IP address |
 | `lrclib.net` | Synced lyrics | Song title and artist |
+| `api.github.com` | Update check | IP address |
 
 ### Changes to Windows
 
-- **Hide Windows popups** sets `ShowBanner = 0` per app under `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings`. The original values are backed up and restored when you turn it off or quit.
+- **Hide Windows popups** sets `ShowBanner = 0` per app under `HKCU\Software\Microsoft\Windows\CurrentVersion\Notifications\Settings`. Original values are restored when you turn it off or quit.
 - **Launch at startup** adds a startup entry for your user.
 
-#### If popups stay hidden
-
-This can happen if Belovyn is force-closed. Start it again and turn **Hide Windows popups** off, or re-enable banners in **Settings > System > Notifications**.
+If popups stay hidden after a force close, start Belovyn and turn the option off, or re-enable banners in **Windows Settings > System > Notifications**.
 
 ## Known limitations
 
 - The first notification from a new app may still show the native popup.
-- Apps that don't use standard Windows notifications can't be mirrored.
+- Apps without standard Windows notifications can't be mirrored.
 - You can't reply to messages from the island.
-- Islamic holidays can differ by a day from official announcements. Nyepi and Vesak are not included.
-- Lyrics appear only when LRCLIB has synced lyrics for the song.
+- Islamic holidays can differ by a day from official announcements. Nyepi and Vesak aren't included.
+- Lyrics appear only when LRCLIB has synced lyrics.
+
+## Build from source
+
+Requires [Rust](https://rustup.rs) 1.88+ and Visual Studio Build Tools with **Desktop development with C++**.
+
+```bash
+git clone -b https://github.com/ahmadbisry-1626/belovyn
+cd belovyn
+cargo build --release
+```
+
+To build the installer, install [WiX Toolset v3](https://github.com/wixtoolset/wix3/releases), then:
+
+```bash
+cargo install cargo-wix
+cargo wix
+```
 
 ## Credits
 
