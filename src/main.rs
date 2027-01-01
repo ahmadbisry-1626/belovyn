@@ -30,6 +30,7 @@ mod todo;
 mod tools;
 mod tray;
 mod ui;
+mod update;
 mod volume;
 mod weather;
 
@@ -816,6 +817,7 @@ fn main() -> Result<()> {
         sysmon::sample_quick();
 
         settings::start(hwnd);
+        update::check();
         system::watch_fullscreen(hwnd);
         system::watch_display(hwnd);
         system::apply(hwnd);

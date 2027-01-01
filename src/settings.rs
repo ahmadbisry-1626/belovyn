@@ -1,6 +1,7 @@
 use crate::{
     banners, clipboard, notifs, prefs, system,
     ui::{Fonts, rgba, rounded, utf16},
+    update,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -137,6 +138,37 @@ fn choice(
 
 fn open_path(path: &str) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+fn update_item() -> Item {
+    use update::Status;
+    let (hint, control) = match update::status() {
+        Status::Idle => (
+            "See if there's a new version".into(),
+            Control::Button("Check", false),
+        ),
+        Status::Checking => (
+            "Looking for a new version".into(),
+            Control::Label("Checking…"),
+        ),
+        Status::Current => ("You're up to date".into(), Control::Button("Check", false)),
+        Status::Available { version, .. } => (
+            format!("Version {version} is available"),
+            Control::Button("Update", false),
+        ),
+        Status::Downloading => (
+            "Belovyn will restart when it's done".into(),
+            Control::Label("Downloading…"),
+        ),
+        Status::Failed => (
+            "Couldn't reach GitHub".to_string(),
+            Control::Button("Retry", false),
+        ),
+    };
+    item("Updates", hint, control, |_| match update::status() {
+        Status::Available { .. } => update::install(),
+        _ => update::check(),
+    })
 }
 
 // Everything on one page: what's shown, what's picked and what a click does
@@ -359,6 +391,7 @@ fn sections(page: usize) -> Vec<Section> {
                     Control::Label(env!("CARGO_PKG_VERSION")),
                     |_| {},
                 ),
+                update_item(),
                 item(
                     "Source code",
                     "Report bugs and follow updates",
@@ -873,6 +906,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             render(hwnd);
         }
         WM_TIMER if wp.0 == ANIM => render(hwnd),
+        update::WM_UPDATE => render(hwnd),
         WM_KEYDOWN if wp.0 == usize::from(VK_ESCAPE.0) => unsafe {
             let _ = DestroyWindow(hwnd);
         },
