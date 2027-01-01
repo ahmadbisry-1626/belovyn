@@ -1,11 +1,9 @@
 // Expanded header extras: CPU/GPU pill left of the eyes, pin button beside the gear
 use crate::{
-    fx,
-    gpu::Gpu,
-    sysmon, tools,
+    fx, gpu, sysmon, tools,
     ui::{Fonts, rgba, rounded, utf16},
 };
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use windows::Win32::{
     Foundation::HWND,
     Graphics::{
@@ -17,7 +15,6 @@ use windows::Win32::{
 
 thread_local! {
     static PINNED: Cell<bool> = const { Cell::new(false) };
-    static GPU: RefCell<Option<Option<Gpu>>> = const { RefCell::new(None) };
     static STATS: Cell<(f32, Option<f32>)> = const { Cell::new((0.0, None)) };
 }
 
@@ -50,8 +47,8 @@ pub fn stats_hit(x: f32, y: f32, width: f32) -> bool {
 }
 
 // Runs on the 1s tick. True when the numbers on screen changed.
-pub fn sample(hwnd: HWND, tab: usize) -> bool {
-    if !unsafe { IsWindowVisible(hwnd) }.as_bool() {
+pub fn sample(hwnd: HWND, tab: usize, expanded: bool) -> bool {
+    if !expanded || !unsafe { IsWindowVisible(hwnd) }.as_bool() {
         return false;
     }
     // the Tools pages may already be reading these, don't read twice
@@ -59,13 +56,9 @@ pub fn sample(hwnd: HWND, tab: usize) -> bool {
         sysmon::sample_quick();
     }
     let gpu = if tab == 0 && tools::system_open() {
-        sysmon::gpu_usage()
+        gpu::usage()
     } else {
-        GPU.with_borrow_mut(|slot| {
-            let gpu = slot.get_or_insert_with(Gpu::new).as_mut()?;
-            gpu.sample();
-            gpu.usage
-        })
+        gpu::sample()
     };
     let next = (sysmon::summary().0.round(), gpu.map(f32::round));
     STATS.replace(next) != next

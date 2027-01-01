@@ -1,5 +1,5 @@
 use crate::{
-    gpu::Gpu,
+    gpu,
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::{
@@ -479,7 +479,6 @@ const CPU: usize = 1;
 
 #[derive(Default)]
 struct Extra {
-    gpu: Option<Gpu>,
     system: System,
     top: [Vec<App>; 2],                          // by RAM, by CPU
     icons: HashMap<String, Option<ID2D1Bitmap>>, // None = loading or no icon
@@ -494,14 +493,9 @@ thread_local! {
 }
 
 fn sample_extra() {
+    gpu::sample();
     EXTRA.with_borrow_mut(|slot| {
-        let e = slot.get_or_insert_with(|| Extra {
-            gpu: Gpu::new(),
-            ..Default::default()
-        });
-        if let Some(gpu) = &mut e.gpu {
-            gpu.sample();
-        }
+        let e = slot.get_or_insert_with(Extra::default);
         if e.samples >= 2 && e.procs_at.is_some_and(|at| at.elapsed() < EVERY_PROCS) {
             return;
         }
@@ -542,8 +536,10 @@ fn sample_extra() {
             e.top[mode].clear();
             for &(name, (bytes, cpu, count, path)) in apps.iter().take(5) {
                 let mut name = name.to_string_lossy().trim_end_matches(".exe").to_string();
-                if let Some(first) = name.get_mut(0..1) {
-                    first.make_ascii_uppercase();
+                if name.as_bytes().first().is_some_and(u8::is_ascii_lowercase) {
+                    if let Some(first) = name.get_mut(0..1) {
+                        first.make_ascii_uppercase();
+                    }
                 }
                 if let Some(path) = path
                     && !e.icons.contains_key(&name)
@@ -600,9 +596,6 @@ fn bitmap(target: &ID2D1RenderTarget, icon: Icon) -> Option<ID2D1Bitmap> {
     unsafe { target.CreateBitmap(size, Some(pixels), icon.width * 4, &properties) }.ok()
 }
 
-pub fn gpu_usage() -> Option<f32> {
-    EXTRA.with_borrow(|slot| slot.as_ref()?.gpu.as_ref()?.usage)
-}
 
 // Frees the process list and GPU handles when the monitor is closed
 pub fn close() {
@@ -840,37 +833,37 @@ fn draw_extra(
             INK_MAIN,
             [PAD + 12.0, 260.0, PAD + 60.0, 278.0],
         );
-        match &e.gpu {
-            Some(gpu) => {
-                let usage = gpu.usage.map_or("--".into(), |u| format!("{u:.0}%"));
+        let has_gpu = gpu::with(|gpu| {
+            let usage = gpu.usage.map_or("--".into(), |u| format!("{u:.0}%"));
+            text(
+                &usage,
+                &fonts.hero,
+                INK_MAIN,
+                [PAD + 12.0, 280.0, PAD + 130.0, 312.0],
+            );
+            if let Some(t) = gpu.temp {
+                let temp = format!("{t:.0}\u{B0}C");
                 text(
-                    &usage,
-                    &fonts.hero,
-                    INK_MAIN,
-                    [PAD + 12.0, 280.0, PAD + 130.0, 312.0],
-                );
-                if let Some(t) = gpu.temp {
-                    let temp = format!("{t:.0}\u{B0}C");
-                    text(
-                        &temp,
-                        &fonts.tile_title,
-                        ACCENT_DISK,
-                        [PAD + 162.0, 260.0, PAD + 210.0, 278.0],
-                    );
-                }
-                text(
-                    &gpu.name,
-                    &fonts.tile_sub,
-                    INK_SUB,
-                    [PAD + 12.0, 314.0, PAD + 208.0, 330.0],
+                    &temp,
+                    &fonts.tile_title,
+                    ACCENT_DISK,
+                    [PAD + 162.0, 260.0, PAD + 210.0, 278.0],
                 );
             }
-            None => text(
+            text(
+                &gpu.name,
+                &fonts.tile_sub,
+                INK_SUB,
+                [PAD + 12.0, 314.0, PAD + 208.0, 330.0],
+            );
+        });
+        if has_gpu.is_none() {
+            text(
                 "Not available",
                 &fonts.tile_sub,
                 INK_SUB,
                 [PAD + 12.0, 286.0, PAD + 208.0, 304.0],
-            ),
+            );
         }
 
         // top 3 preview, click for all 5

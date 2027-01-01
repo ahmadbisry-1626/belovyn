@@ -172,6 +172,9 @@ fn shell_icon(path: String) -> Option<Vec<u8>> {
     if w == 0 || h == 0 {
         return None;
     }
+    if w == art && h == art {
+        return Some(icon.pixels);
+    }
     // stretch or shrink to the size the drawing code expects
     let mut pixels = Vec::with_capacity(art * art * 4);
     for y in 0..art {

@@ -1,5 +1,5 @@
 // GPU usage (PDH, like Task Manager) and temperature (graphics driver). No admin needed.
-use std::{collections::HashMap, ffi::c_void};
+use std::{cell::RefCell, collections::HashMap, ffi::c_void};
 use windows::{Wdk::Graphics::Direct3D::*, Win32::System::Performance::*, core::w};
 
 pub struct Gpu {
@@ -9,8 +9,29 @@ pub struct Gpu {
     query: PDH_HQUERY,
     counter: PDH_HCOUNTER,
     buffer: Vec<u64>, // reused between samples, u64 keeps it aligned
+    engines: HashMap<String, f64>,
     pub usage: Option<f32>,
     pub temp: Option<f32>,
+}
+
+thread_local! {
+    static SHARED: RefCell<Option<Option<Gpu>>> = const { RefCell::new(None) };
+}
+
+pub fn sample() -> Option<f32> {
+    SHARED.with_borrow_mut(|slot| {
+        let gpu = slot.get_or_insert_with(Gpu::new).as_mut()?;
+        gpu.sample_inner();
+        gpu.usage
+    })
+}
+
+pub fn usage() -> Option<f32> {
+    SHARED.with_borrow(|slot| slot.as_ref()?.as_ref()?.usage)
+}
+
+pub fn with<R>(f: impl FnOnce(&Gpu) -> R) -> Option<R> {
+    SHARED.with_borrow(|slot| slot.as_ref()?.as_ref().map(f))
 }
 
 fn query_info<T>(adapter: u32, kind: KMTQUERYADAPTERINFOTYPE, out: &mut T) -> bool {
@@ -81,6 +102,7 @@ impl Gpu {
             query: Default::default(),
             counter: Default::default(),
             buffer: Vec::new(),
+            engines: HashMap::new(),
             usage: None,
             temp: None,
         };
@@ -93,7 +115,7 @@ impl Gpu {
         Some(gpu)
     }
 
-    pub fn sample(&mut self) {
+    fn sample_inner(&mut self) {
         self.temp = temperature(self.adapter);
         self.usage = self.read_usage();
     }
@@ -101,7 +123,7 @@ impl Gpu {
     // Sum every process per engine, then show the busiest engine
     fn read_usage(&mut self) -> Option<f32> {
         unsafe {
-            if PdhCollectQueryData(self.query) != 0 {
+            if self.query.0.is_null() || PdhCollectQueryData(self.query) != 0 {
                 return None;
             }
             let (mut bytes, mut count) = (0u32, 0u32);
@@ -127,25 +149,30 @@ impl Gpu {
             {
                 return None;
             }
-            let mut engines: HashMap<String, f64> = HashMap::new();
+            self.engines.clear();
             for item in std::slice::from_raw_parts(items, count as usize) {
+                let val = item.FmtValue.Anonymous.doubleValue;
+                if val <= 0.0 {
+                    continue;
+                }
                 let Ok(mut name) = item.szName.to_string() else {
                     continue;
                 };
                 name.make_ascii_lowercase();
                 if let Some(at) = name.find(&self.luid) {
-                    *engines.entry(name.split_off(at)).or_default() +=
-                        item.FmtValue.Anonymous.doubleValue;
+                    *self.engines.entry(name.split_off(at)).or_default() += val;
                 }
             }
-            Some(engines.into_values().fold(0.0, f64::max).min(100.0) as f32)
+            Some(self.engines.values().copied().fold(0.0, f64::max).min(100.0) as f32)
         }
     }
 }
 
 impl Drop for Gpu {
     fn drop(&mut self) {
-        unsafe { PdhCloseQuery(self.query) };
+        if !self.query.0.is_null() {
+            unsafe { PdhCloseQuery(self.query) };
+        }
         close(self.adapter);
     }
 }
