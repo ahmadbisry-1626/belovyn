@@ -30,7 +30,11 @@ Music, notifications, files, tools and more, one hover away.
 
 ## The eyes
 
+<div align="center">
+
 <img width="480" height="270" alt="2027-01-01 13-38-38_2" src="https://github.com/user-attachments/assets/63cff937-2a06-4690-8fab-9202ca945659" />
+
+</div>
 
 - Bop along to music, perk up at notifications and wink when you copy
 - Watch you type, and worry when you delete a lot
