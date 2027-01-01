@@ -64,7 +64,6 @@ fn push_cpu(m: &mut Monitor, cpu: f32) {
 }
 
 pub fn sample() {
-    sample_extra();
     MONITOR.with_borrow_mut(|slot| {
         let m = slot.get_or_insert_with(init_monitor);
         m.system.refresh_cpu_usage();
@@ -87,6 +86,7 @@ pub fn sample() {
         networks.refresh(true);
         m.down = networks.values().map(|n| n.received()).sum::<u64>() as f64 / seconds;
         m.up = networks.values().map(|n| n.transmitted()).sum::<u64>() as f64 / seconds;
+        sample_extra(&mut m.system);
     });
 }
 
@@ -479,7 +479,6 @@ const CPU: usize = 1;
 
 #[derive(Default)]
 struct Extra {
-    system: System,
     top: [Vec<App>; 2],                          // by RAM, by CPU
     icons: HashMap<String, Option<ID2D1Bitmap>>, // None = loading or no icon
     procs_at: Option<Instant>,
@@ -492,7 +491,7 @@ thread_local! {
     static MODE: Cell<usize> = const { Cell::new(RAM) };
 }
 
-fn sample_extra() {
+fn sample_extra(system: &mut System) {
     gpu::sample();
     EXTRA.with_borrow_mut(|slot| {
         let e = slot.get_or_insert_with(Extra::default);
@@ -501,7 +500,7 @@ fn sample_extra() {
         }
         e.procs_at = Some(Instant::now());
         e.samples = e.samples.saturating_add(1);
-        e.system.refresh_processes_specifics(
+        system.refresh_processes_specifics(
             ProcessesToUpdate::All,
             true,
             ProcessRefreshKind::nothing()
@@ -514,7 +513,7 @@ fn sample_extra() {
 
         // group by name, so Chrome shows once
         let mut apps: HashMap<&OsStr, (u64, f32, u32, Option<&std::path::Path>)> = HashMap::new();
-        for (pid, p) in e.system.processes() {
+        for (pid, p) in system.processes() {
             if pid.as_u32() == 0 {
                 continue; // the idle process
             }
