@@ -1,4 +1,4 @@
-use crate::{banners, media, prefs};
+use crate::{banners, media, prefs, shelf::load_icon_sized};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -15,11 +15,15 @@ use windows::{
     },
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+        },
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
     core::Result,
 };
+use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 pub const WM_NOTIF: u32 = WM_APP + 3;
 const KEEP: usize = 50;
@@ -144,6 +148,41 @@ fn allowed(listener: &UserNotificationListener) -> bool {
 
 type Icons = HashMap<String, Option<Arc<Vec<u8>>>>;
 
+// Apps without a Start menu entry often list their icon here
+fn registered_icon(app_id: &str) -> Option<String> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(format!(r"Software\Classes\AppUserModelId\{app_id}"))
+        .and_then(|key| key.get_value("IconUri"))
+        .ok()
+}
+
+// Windows downscales this well, and it stays close to the size on screen
+const ICON_PX: usize = 64;
+
+// The Windows shell icon as ICON_PX squared. It wants its own single-threaded COM.
+fn shell_icon(path: String) -> Option<Vec<u8>> {
+    let worker = thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let icon = load_icon_sized(&path, ICON_PX as i32).ok();
+        CoUninitialize();
+        icon
+    });
+    let icon = worker.join().ok()??;
+    let (w, h, art) = (icon.width as usize, icon.height as usize, ICON_PX);
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // stretch or shrink to the size the drawing code expects
+    let mut pixels = Vec::with_capacity(art * art * 4);
+    for y in 0..art {
+        for x in 0..art {
+            let at = (y * h / art * w + x * w / art) * 4;
+            pixels.extend_from_slice(&icon.pixels[at..at + 4]);
+        }
+    }
+    Some(pixels)
+}
+
 fn read(n: &UserNotification, icons: &mut Icons) -> Result<Item> {
     let info = n.AppInfo()?;
     let display = info.DisplayInfo()?;
@@ -151,14 +190,17 @@ fn read(n: &UserNotification, icons: &mut Icons) -> Result<Item> {
     let icon = icons
         .entry(app_id.clone())
         .or_insert_with(|| {
-            let logo = display.GetLogo(Size {
-                Width: 48.0,
-                Height: 48.0,
-            });
-            let stream = logo.and_then(|l| l.OpenReadAsync()).and_then(|op| op.get());
-            stream
-                .and_then(|s| media::decode_square(&s))
-                .ok()
+            // the Start menu icon, then the toast logo, then the registered icon file
+            shell_icon(format!(r"shell:AppsFolder\{app_id}"))
+                .or_else(|| {
+                    let logo = display.GetLogo(Size {
+                        Width: 48.0,
+                        Height: 48.0,
+                    });
+                    let stream = logo.and_then(|l| l.OpenReadAsync()).and_then(|op| op.get());
+                    stream.and_then(|s| media::decode_square(&s)).ok()
+                })
+                .or_else(|| shell_icon(registered_icon(&app_id)?))
                 .map(Arc::new)
         })
         .clone();

@@ -1,9 +1,14 @@
-use crate::ui::{Fonts, rgba, rounded, utf16};
+use crate::{
+    gpu::Gpu,
+    ui::{Fonts, rgba, rounded, utf16},
+};
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::OsStr,
     time::{Duration, Instant},
 };
-use sysinfo::{Disks, Networks, System};
+use sysinfo::{Disks, Networks, ProcessRefreshKind, ProcessesToUpdate, System};
 use windows::Win32::Graphics::{
     Direct2D::{Common::*, *},
     DirectWrite::*,
@@ -59,6 +64,7 @@ fn push_cpu(m: &mut Monitor, cpu: f32) {
 }
 
 pub fn sample() {
+    sample_extra();
     MONITOR.with_borrow_mut(|slot| {
         let m = slot.get_or_insert_with(init_monitor);
         m.system.refresh_cpu_usage();
@@ -208,6 +214,10 @@ pub fn draw(
         );
     }
 
+    draw_extra(target, brush, fonts, width, alpha);
+    if PROCS.get() {
+        return;
+    }
     MONITOR.with_borrow(|slot| {
         let Some(m) = slot else { return };
 
@@ -441,6 +451,456 @@ pub fn draw(
                 );
                 draw_bar(sx + 11.0, row_y + 13.0, half_w - 22.0, 4.5, part, d_color);
             }
+        }
+    });
+}
+
+// ---------- GPU + top RAM apps ----------
+use crate::shelf::{Icon, load_icon};
+use std::{path::PathBuf, sync::Mutex, thread};
+use sysinfo::UpdateKind;
+use windows::Win32::{
+    Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+    System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+};
+const EVERY_PROCS: Duration = Duration::from_secs(2);
+
+struct App {
+    name: String,
+    bytes: u64,
+    cpu: f32,
+    count: u32,
+}
+
+static LOADED: Mutex<Vec<(String, Option<Icon>)>> = Mutex::new(Vec::new());
+const COLORS: [u32; 5] = [0xA6DAFF, 0xC9B6FF, 0xFFB3D9, 0xFFE599, 0x9DF3C4];
+const RAM: usize = 0;
+const CPU: usize = 1;
+
+#[derive(Default)]
+struct Extra {
+    gpu: Option<Gpu>,
+    system: System,
+    top: [Vec<App>; 2],                          // by RAM, by CPU
+    icons: HashMap<String, Option<ID2D1Bitmap>>, // None = loading or no icon
+    procs_at: Option<Instant>,
+    samples: u32, // CPU usage needs two readings
+}
+
+thread_local! {
+    static EXTRA: RefCell<Option<Extra>> = const { RefCell::new(None) };
+    static PROCS: Cell<bool> = const { Cell::new(false) };
+    static MODE: Cell<usize> = const { Cell::new(RAM) };
+}
+
+fn sample_extra() {
+    EXTRA.with_borrow_mut(|slot| {
+        let e = slot.get_or_insert_with(|| Extra {
+            gpu: Gpu::new(),
+            ..Default::default()
+        });
+        if let Some(gpu) = &mut e.gpu {
+            gpu.sample();
+        }
+        if e.samples >= 2 && e.procs_at.is_some_and(|at| at.elapsed() < EVERY_PROCS) {
+            return;
+        }
+        e.procs_at = Some(Instant::now());
+        e.samples = e.samples.saturating_add(1);
+        e.system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_memory()
+                .with_cpu()
+                .with_exe(UpdateKind::OnlyIfNotSet),
+        );
+        // sysinfo counts 100% per core, Task Manager 100% for the whole CPU
+        let cores = thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+
+        // group by name, so Chrome shows once
+        let mut apps: HashMap<&OsStr, (u64, f32, u32, Option<&std::path::Path>)> = HashMap::new();
+        for (pid, p) in e.system.processes() {
+            if pid.as_u32() == 0 {
+                continue; // the idle process
+            }
+            let app = apps.entry(p.name()).or_default();
+            app.0 += p.memory();
+            app.1 += p.cpu_usage() / cores;
+            app.2 += 1;
+            app.3 = app.3.or(p.exe());
+        }
+        let mut apps: Vec<_> = apps.into_iter().collect();
+
+        let mut wanted: Vec<(String, PathBuf)> = Vec::new();
+        for mode in [RAM, CPU] {
+            if mode == RAM {
+                apps.sort_unstable_by_key(|a| std::cmp::Reverse(a.1.0));
+            } else {
+                apps.sort_unstable_by(|a, b| b.1.1.total_cmp(&a.1.1));
+            }
+            e.top[mode].clear();
+            for &(name, (bytes, cpu, count, path)) in apps.iter().take(5) {
+                let mut name = name.to_string_lossy().trim_end_matches(".exe").to_string();
+                if let Some(first) = name.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                if let Some(path) = path
+                    && !e.icons.contains_key(&name)
+                {
+                    e.icons.insert(name.clone(), None);
+                    wanted.push((name.clone(), path.to_path_buf()));
+                }
+                e.top[mode].push(App {
+                    name,
+                    bytes,
+                    cpu,
+                    count,
+                });
+            }
+        }
+        load_icons(wanted);
+    });
+}
+
+// Off the UI thread, because reading an icon can hit the disk
+fn load_icons(wanted: Vec<(String, PathBuf)>) {
+    if wanted.is_empty() {
+        return;
+    }
+    thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        for (name, path) in wanted {
+            let icon = load_icon(&path.to_string_lossy()).ok();
+            LOADED
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((name, icon));
+        }
+        unsafe { CoUninitialize() };
+    });
+}
+
+fn bitmap(target: &ID2D1RenderTarget, icon: Icon) -> Option<ID2D1Bitmap> {
+    let properties = D2D1_BITMAP_PROPERTIES {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+    };
+    let size = D2D_SIZE_U {
+        width: icon.width,
+        height: icon.height,
+    };
+    let pixels = icon.pixels.as_ptr().cast();
+    unsafe { target.CreateBitmap(size, Some(pixels), icon.width * 4, &properties) }.ok()
+}
+
+pub fn gpu_usage() -> Option<f32> {
+    EXTRA.with_borrow(|slot| slot.as_ref()?.gpu.as_ref()?.usage)
+}
+
+// Frees the process list and GPU handles when the monitor is closed
+pub fn close() {
+    PROCS.set(false);
+    EXTRA.take();
+}
+
+// Back button: true if it only left the Top apps page
+pub fn back() -> bool {
+    PROCS.replace(false)
+}
+
+pub fn click(x: f32, y: f32, width: f32) {
+    let right = width - PAD;
+    let [left, top, w, h] = toggle_rect(PROCS.get(), right);
+    if (left..left + w).contains(&x) && (top..top + h).contains(&y) {
+        MODE.set(if x < left + w / 2.0 { RAM } else { CPU });
+    } else if !PROCS.get() && (PREVIEW_X..right).contains(&x) && (252.0..334.0).contains(&y) {
+        PROCS.set(true);
+    }
+}
+
+const PREVIEW_X: f32 = PAD + 220.0 + GAP;
+
+// in the header of the full page (beside "Live"), or of the preview card
+fn toggle_rect(page: bool, right: f32) -> [f32; 4] {
+    if page {
+        [right - 152.0, 88.0, 88.0, 20.0]
+    } else {
+        [right - 98.0, 256.0, 88.0, 20.0]
+    }
+}
+
+fn draw_extra(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    fonts: &Fonts,
+    width: f32,
+    alpha: f32,
+) {
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [l, t, r, b]: [f32; 4]| unsafe {
+        brush.SetColor(&rgba(color, alpha));
+        let area = D2D_RECT_F {
+            left: l,
+            top: t,
+            right: r,
+            bottom: b,
+        };
+        target.DrawText(
+            &utf16(s),
+            format,
+            &area,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    };
+    let fill = |[x, y, w, h]: [f32; 4], radius: f32, color: u32, a: f32| unsafe {
+        brush.SetColor(&rgba(color, a * alpha));
+        target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
+    };
+    // app icon, or its first letter when Windows won't give one
+    let icon = |e: &Extra, name: &str, color: u32, x: f32, y: f32, size: f32| {
+        if let Some(Some(image)) = e.icons.get(name) {
+            let area = D2D_RECT_F {
+                left: x,
+                top: y,
+                right: x + size,
+                bottom: y + size,
+            };
+            unsafe {
+                target.DrawBitmap(
+                    image,
+                    Some(&area),
+                    alpha,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    None,
+                )
+            };
+        } else {
+            fill([x, y, size, size], size * 0.3, color, 0.9);
+            let first = name.get(0..1).unwrap_or("?");
+            text(
+                first,
+                &fonts.mini_label,
+                0x1E1B24,
+                [x, y, x + size, y + size],
+            );
+        }
+    };
+    let short = |name: &str, max: usize| match name.char_indices().nth(max) {
+        Some((at, _)) => format!("{}\u{2026}", &name[..at]),
+        None => name.to_string(),
+    };
+    let right = width - PAD;
+    let page = PROCS.get();
+    let mode = MODE.get();
+    let title = if mode == RAM {
+        "Top RAM apps"
+    } else {
+        "Top CPU apps"
+    };
+    let toggle = || {
+        let rect @ [x, y, w, h] = toggle_rect(page, right);
+        crate::fx::zone(rect);
+        fill(rect, h / 2.0, 0xFFFFFF, 0.08);
+        let half = w / 2.0;
+        fill(
+            [x + half * mode as f32 + 2.0, y + 2.0, half - 4.0, h - 4.0],
+            8.0,
+            ACCENT_RAM,
+            0.95,
+        );
+        for (i, label) in ["RAM", "CPU"].into_iter().enumerate() {
+            let color = if i == mode { 0x1E1B24 } else { INK_SUB };
+            let left = x + half * i as f32;
+            text(
+                label,
+                &fonts.mini_label,
+                color,
+                [left, y, left + half, y + h],
+            );
+        }
+    };
+
+    EXTRA.with_borrow_mut(|slot| {
+        let Some(e) = slot else { return };
+        for (name, loaded) in LOADED.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            e.icons.insert(name, loaded.and_then(|i| bitmap(target, i)));
+        }
+        let ready = e.samples >= 2;
+        let value = |app: &App| {
+            if mode == RAM {
+                format!("{:.0} MB", app.bytes as f64 / 1_048_576.0)
+            } else if ready {
+                format!("{:.1}%", app.cpu)
+            } else {
+                "--".into()
+            }
+        };
+
+        if page {
+            text(
+                title,
+                &fonts.tile_title,
+                INK_MAIN,
+                [PAD + 74.0, 89.0, right - 160.0, 108.0],
+            );
+            toggle();
+            let (used, total, cpu) = MONITOR.with_borrow(|m| {
+                m.as_ref().map_or((0, 1, 0.0), |m| {
+                    let s = &m.system;
+                    (
+                        s.used_memory(),
+                        s.total_memory().max(1),
+                        s.global_cpu_usage(),
+                    )
+                })
+            });
+            let full = right - PAD;
+            let part = |bytes: u64, cpu: f32| {
+                let p = if mode == RAM {
+                    bytes as f32 / total as f32
+                } else {
+                    cpu / 100.0
+                };
+                p.clamp(0.0, 1.0)
+            };
+
+            // usage map: one colour per app, grey for everything else in use
+            fill([PAD, 118.0, full, 10.0], 5.0, 0xFFFFFF, 0.07);
+            fill(
+                [PAD, 118.0, full * part(used, cpu), 10.0],
+                5.0,
+                0xFFFFFF,
+                0.16,
+            );
+            let mut x = PAD;
+            for (app, color) in e.top[mode].iter().zip(COLORS) {
+                let w = (full * part(app.bytes, app.cpu)).min(right - x);
+                if w > 0.5 {
+                    fill([x, 118.0, (w - 2.0).max(2.0), 10.0], 3.0, color, 1.0);
+                    x += w;
+                }
+            }
+            let caption = if mode == RAM {
+                format!("{:.1} of {:.1} GB in use", gb(used), gb(total))
+            } else {
+                format!("{cpu:.0}% of CPU in use")
+            };
+            text(
+                &caption,
+                &fonts.tile_sub,
+                INK_SUB,
+                [PAD, 132.0, right, 147.0],
+            );
+
+            for (i, app) in e.top[mode].iter().enumerate() {
+                let y = 150.0 + i as f32 * 39.0;
+                fill([PAD, y, full, 36.0], 12.0, 0xFFFFFF, 0.04);
+                fill([PAD + 8.0, y + 10.0, 3.0, 16.0], 1.5, COLORS[i], 1.0);
+                icon(e, &app.name, COLORS[i], PAD + 20.0, y + 6.0, 24.0);
+                let name = short(&app.name, 28);
+                text(
+                    &name,
+                    &fonts.tile_title,
+                    INK_MAIN,
+                    [PAD + 54.0, y + 9.0, right - 200.0, y + 28.0],
+                );
+                let count = match app.count {
+                    1 => "1 process".into(),
+                    n => format!("{n} processes"),
+                };
+                text(
+                    &count,
+                    &fonts.tile_sub,
+                    INK_SUB,
+                    [right - 190.0, y + 11.0, right - 100.0, y + 28.0],
+                );
+                text(
+                    &value(app),
+                    &fonts.tile_title,
+                    COLORS[i],
+                    [right - 74.0, y + 9.0, right - 8.0, y + 28.0],
+                );
+            }
+            return;
+        }
+
+        // GPU card
+        fill([PAD, 252.0, 220.0, 82.0], 16.0, ACCENT_DISK, 0.11);
+        text(
+            "GPU",
+            &fonts.tile_title,
+            INK_MAIN,
+            [PAD + 12.0, 260.0, PAD + 60.0, 278.0],
+        );
+        match &e.gpu {
+            Some(gpu) => {
+                let usage = gpu.usage.map_or("--".into(), |u| format!("{u:.0}%"));
+                text(
+                    &usage,
+                    &fonts.hero,
+                    INK_MAIN,
+                    [PAD + 12.0, 280.0, PAD + 130.0, 312.0],
+                );
+                if let Some(t) = gpu.temp {
+                    let temp = format!("{t:.0}\u{B0}C");
+                    text(
+                        &temp,
+                        &fonts.tile_title,
+                        ACCENT_DISK,
+                        [PAD + 162.0, 260.0, PAD + 210.0, 278.0],
+                    );
+                }
+                text(
+                    &gpu.name,
+                    &fonts.tile_sub,
+                    INK_SUB,
+                    [PAD + 12.0, 314.0, PAD + 208.0, 330.0],
+                );
+            }
+            None => text(
+                "Not available",
+                &fonts.tile_sub,
+                INK_SUB,
+                [PAD + 12.0, 286.0, PAD + 208.0, 304.0],
+            ),
+        }
+
+        // top 3 preview, click for all 5
+        let zone = crate::fx::zone([PREVIEW_X, 252.0, right - PREVIEW_X, 82.0]);
+        fill(zone.rect, 16.0, ACCENT_RAM, 0.11 + 0.07 * zone.amount);
+        let heading = format!("{title}  \u{203A}");
+        text(
+            &heading,
+            &fonts.tile_title,
+            INK_MAIN,
+            [PREVIEW_X + 14.0, 258.0, right - 104.0, 276.0],
+        );
+        toggle();
+        let column = (right - PREVIEW_X - 12.0) / 3.0;
+        for (i, app) in e.top[mode].iter().take(3).enumerate() {
+            let x = PREVIEW_X + 6.0 + column * i as f32;
+            icon(e, &app.name, COLORS[i], x + 8.0, 288.0, 30.0);
+            let name = short(&app.name, 8);
+            text(
+                &name,
+                &fonts.tile_sub,
+                INK_MAIN,
+                [x + 44.0, 288.0, x + column, 303.0],
+            );
+            text(
+                &value(app),
+                &fonts.tile_sub,
+                COLORS[i],
+                [x + 44.0, 304.0, x + column, 319.0],
+            );
         }
     });
 }

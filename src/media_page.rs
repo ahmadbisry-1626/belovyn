@@ -1,6 +1,6 @@
 use crate::{
     fx, lyrics_view,
-    media::{self, ART, Control, DEFAULT_TINT},
+    media::{self, Control, DEFAULT_TINT},
     ui::{Fonts, rgba, rounded, utf16},
     volume,
 };
@@ -373,7 +373,8 @@ pub(crate) fn build_cover_brush(
     pixels: &[u8],
     side: f32,
 ) -> Option<ID2D1BitmapBrush> {
-    let dpi = 96.0 * ART as f32 / side.max(1.0);
+    let art = (pixels.len() / 4).isqrt() as u32; // album art and icons differ in size
+    let dpi = 96.0 * art as f32 / side.max(1.0);
     let properties = D2D1_BITMAP_PROPERTIES {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -384,11 +385,11 @@ pub(crate) fn build_cover_brush(
     };
     unsafe {
         let size = D2D_SIZE_U {
-            width: ART,
-            height: ART,
+            width: art,
+            height: art,
         };
         let data = Some(pixels.as_ptr().cast());
-        let bitmap = target.CreateBitmap(size, data, ART * 4, &properties).ok()?;
+        let bitmap = target.CreateBitmap(size, data, art * 4, &properties).ok()?;
         target.CreateBitmapBrush(&bitmap, None, None).ok()
     }
 }

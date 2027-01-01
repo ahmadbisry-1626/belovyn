@@ -9,6 +9,8 @@ mod draw;
 mod eyedropper;
 mod eyes;
 mod fx;
+mod gpu;
+mod header;
 mod lyrics;
 mod lyrics_view;
 mod media;
@@ -167,7 +169,8 @@ impl App {
         let notes = self.tab == 0 && tools::notes_open();
         let wide = if matches!(self.tab, 3..=6) { 1.0 } else { 0.0 };
         let clip = self.tab == 0 && tools::clipboard_open();
-        let tall = if notes || clip || matches!(self.tab, 2 | 6 | 7) {
+        let system = self.tab == 0 && tools::system_open();
+        let tall = if notes || clip || system || matches!(self.tab, 2 | 6 | 7) {
             1.0
         } else {
             0.0
@@ -392,7 +395,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             system::stop_hover(hwnd);
             app.set_hover(hwnd, None);
-            if !app.typing(hwnd) {
+            if !app.typing(hwnd) && !header::pinned() {
                 app.set_open(hwnd, 0.0);
             }
         }),
@@ -425,7 +428,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             let inside = (area.left..area.right).contains(&cursor.x)
                 && (area.top..area.bottom).contains(&cursor.y);
-            if !inside {
+            if !inside && !header::pinned() {
                 app.set_open(hwnd, 0.0);
             }
         }),
@@ -439,6 +442,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 );
                 if media_page::release() {
                     app.render(hwnd);
+                    handled = true;
+                } else if app.open.value >= 0.9 && header::pin_hit(x, y, app.width()) {
+                    header::toggle_pin();
+                    app.render(hwnd);
+                    handled = true;
+                } else if app.open.value >= 0.9 && header::stats_hit(x, y, app.width()) {
+                    tools::show_monitor();
+                    app.set_tab(hwnd, 0);
                     handled = true;
                 } else if app.open.value >= 0.9 && ui::gear_at(x, y, app.width()) {
                     // shrink to the notch before settings takes over
@@ -559,7 +570,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
                 dragdrop::LEAVE => {
                     eyes::drag(false);
-                    app.set_open(hwnd, 0.0);
+                    if !header::pinned() {
+                        app.set_open(hwnd, 0.0);
+                    }
                 }
                 _ => eyes::gulp(), // dropped: the next mouse move starts leave tracking
             }
@@ -633,9 +646,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             });
         }
         WM_TIMER if wp.0 == TICK => with_app(|app| {
+            let tools_changed = app.tab == 0 && tools::tick();
+            let stats_changed = header::sample(hwnd, app.tab);
             // Media redraws every second for the progress bar and volume keys
-            if app.tab == 1
-                || (app.tab == 0 && tools::tick())
+            if tools_changed
+                || stats_changed
+                || app.tab == 1
                 || (app.tab != 2 && notif_page::peeking())
             {
                 app.render(hwnd);
@@ -733,6 +749,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         // shutdown or logoff: give Windows its popups back
         WM_ENDSESSION if wp.0 != 0 => shutdown(),
         WM_DESTROY => unsafe {
+            settings::close();
             let _ = notes::flush();
             shutdown();
             system::unwatch_fullscreen(hwnd);

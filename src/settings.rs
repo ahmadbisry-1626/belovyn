@@ -1001,6 +1001,15 @@ fn create() -> Result<()> {
     Ok(())
 }
 
+pub fn close() {
+    let window = WINDOW.get();
+    if window != 0 {
+        unsafe {
+            let _ = DestroyWindow(HWND(window as *mut _));
+        }
+    }
+}
+
 // Opens the page, or brings it to the front if it's already open
 pub fn open() {
     if WINDOW.get() == 0 {
