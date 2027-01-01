@@ -1,0 +1,71 @@
+[package]
+name = "Belovyn"
+version = "0.2.1"
+edition = "2024"
+authors = ["ctbaby"]
+description = "A dynamic island for Windows. It sits at the top of your screen as a small notch with a pair of eyes, and opens on hover into tools, music, notifications, files, screen time, calendar and weather."
+
+[package.metadata.wix]
+eula = false
+
+[dependencies]
+ureq = { version = "3", default-features = false, features = [
+    "native-tls",
+    "gzip",
+] }
+sysinfo = "0.35"
+winreg = "0.55"
+windows-numerics = "0.2"
+windows-core = "0.61"
+windows = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_DirectWrite",
+    "Win32_System_SystemInformation",
+    "Foundation",
+    "Graphics_Imaging",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Data_Json",
+    "Web_Http",
+    "Web_Http_Headers",
+    "ApplicationModel",
+    "Foundation_Collections",
+    "UI_Notifications",
+    "UI_Notifications_Management",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_Graphics_Dwm",
+    "Globalization",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Storage_Packaging_Appx",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Console",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+] }
+
+[profile.release]
+codegen-units = 1
+lto = true
+panic = "abort"
+strip = true
+
+[build-dependencies]
+winresource = "0.1"
