@@ -45,42 +45,38 @@ Choose **Lively**, **Calm** or **Still** in Settings.
 ### Media
 Controls any player that reports to Windows, with album art, seeking, volume, matching colors and synced lyrics.
 
-<img width="722" height="327" alt="Screenshot 2027-01-01 155202" src="https://github.com/user-attachments/assets/d4bc8867-c334-459f-a263-9e03c20db732" />
-<img width="712" height="321" alt="Screenshot 2027-01-01 154933" src="https://github.com/user-attachments/assets/e6aeec5c-c289-4936-aa54-404b44d36aa1" />
+<img width="9192" height="4144" alt="Screenshot 2027-01-01 200013@2x" src="https://github.com/user-attachments/assets/526ea5d4-b63c-4660-9611-7190ced73c5c" />
+<img width="9220" height="4200" alt="Screenshot 2027-01-01 200027@2x" src="https://github.com/user-attachments/assets/63e962ef-a7f3-4605-8f7f-7e0907fe78b7" />
+
 
 
 ### Tools
 System monitor, clipboard history, notes, timer and stopwatch, calculator, eyedropper and screen drawing across all monitors.
 
-<img width="720" height="330" alt="Screenshot 2027-01-01 155254" src="https://github.com/user-attachments/assets/af8e48d6-2631-4573-bd6f-fa73e7faf693" />
-<img width="716" height="437" alt="Screenshot 2027-01-01 155307" src="https://github.com/user-attachments/assets/376c7a49-f491-4259-af37-2382303fdf2c" />
-<img width="727" height="440" alt="Screenshot 2027-01-01 155354" src="https://github.com/user-attachments/assets/acb1342d-7885-419f-b854-a93ce14b68a9" />
-<img width="722" height="325" alt="Screenshot 2027-01-01 155407" src="https://github.com/user-attachments/assets/aaf2dfe5-8345-410e-8e4b-053121848e04" />
-<img width="718" height="327" alt="Screenshot 2027-01-01 155420" src="https://github.com/user-attachments/assets/fd6050e6-f39e-422c-ae34-c46607b904e8" />
-
+<img width="8197" height="3791" alt="Screenshot 2027-01-01 201121" src="https://github.com/user-attachments/assets/c16b82f2-7bdd-4468-9fbc-208747c13b1f" />
+<img width="7272" height="8298" alt="Frame 2" src="https://github.com/user-attachments/assets/e34acff8-fc14-4d26-bda5-94e2e03f9567" />
+<img width="14544" height="13328" alt="Frame 2@2x" src="https://github.com/user-attachments/assets/a7a6e538-f39e-4c54-89fd-4e7faa6f00d5" />
 
 ### Alerts
 Windows notifications stacked by app, with privacy mode, per-app mute and an option to hide native popups.
 
-<img width="263" height="67" alt="Screenshot 2027-01-01 155809" src="https://github.com/user-attachments/assets/fa37f32f-838e-4977-890c-3307592fd059" />
+<img width="14544" height="13328" alt="Alert" src="https://github.com/user-attachments/assets/432091a9-8fec-4584-8088-ec56f1082f88" />
 
 ### Shelf
 Drag files or folders onto the island to pin them, then open them or show them in Explorer later.
 
-<img width="902" height="325" alt="Screenshot 2027-01-01 155933" src="https://github.com/user-attachments/assets/3b14e415-5b9d-4ddd-9e22-23100671e5fe" />
-
+<img width="10892" height="4121" alt="Screenshot 2027-01-01 204501" src="https://github.com/user-attachments/assets/23f97126-16fc-4bbb-bcc9-fad0ad8ddaee" />
 
 ### Calendar and To-do
 A month view with Indonesian national holidays and date notes. Type tasks like `Pay rent friday` or `Call mom today 2pm`, and timed tasks remind you before they're due.
 
-<img width="727" height="440" alt="Screenshot 2027-01-01 160203" src="https://github.com/user-attachments/assets/07e55de0-2b19-451d-9573-8d28bd7b9959" />
-<img width="896" height="327" alt="Screenshot 2027-01-01 160256" src="https://github.com/user-attachments/assets/2530d0e8-e24c-48ea-92d0-eaacae86885d" />
+<img width="9016" height="5250" alt="Screenshot 2027-01-01 204625" src="https://github.com/user-attachments/assets/739425e8-3900-4042-a968-c546d32b25c1" />
 
 ### Weather and Screen time
 Current, hourly and 5-day forecasts, plus time spent per app by day, week or month.
 
-<img width="897" height="325" alt="Screenshot 2027-01-01 160333" src="https://github.com/user-attachments/assets/64a404b2-76b8-464c-953d-7a8309f46875" />
-<img width="902" height="435" alt="Screenshot 2027-01-01 160401" src="https://github.com/user-attachments/assets/12d78c39-4b6a-481e-aebd-6d836711b833" />
+<img width="10892" height="4066" alt="Screenshot 2027-01-01 213626" src="https://github.com/user-attachments/assets/c9603e52-eb93-4c7f-8cc0-3f87dd3c5623" />
+<img width="10802" height="5341" alt="Screenshot 2027-01-01 214427" src="https://github.com/user-attachments/assets/e4131c13-6cd3-42ea-a8e1-04184fd98877" />
 
 
 ## Installation
