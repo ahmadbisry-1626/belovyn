@@ -75,13 +75,13 @@ Drag files or folders onto the island to pin them, then open them or show them i
 A month view with Indonesian national holidays and date notes. Type tasks like `Pay rent friday` or `Call mom today 2pm`, and timed tasks remind you before they're due.
 
 <img width="9016" height="5250" alt="Screenshot 2027-01-01 204625" src="https://github.com/user-attachments/assets/739425e8-3900-4042-a968-c546d32b25c1" />
+<img width="10892" height="4066" alt="Screenshot 2027-01-01 213626" src="https://github.com/user-attachments/assets/c9603e52-eb93-4c7f-8cc0-3f87dd3c5623" />
 
 ### Weather and Screen time
 Current, hourly and 5-day forecasts, plus time spent per app by day, week or month.
 
-<img width="10892" height="4066" alt="Screenshot 2027-01-01 213626" src="https://github.com/user-attachments/assets/c9603e52-eb93-4c7f-8cc0-3f87dd3c5623" />
 <img width="10802" height="5341" alt="Screenshot 2027-01-01 214427" src="https://github.com/user-attachments/assets/e4131c13-6cd3-42ea-a8e1-04184fd98877" />
-
+<img width="10802" height="4096" alt="Screenshot 2027-01-01 213727" src="https://github.com/user-attachments/assets/edeb54b2-f7ba-4e14-ad68-42265b486bc9" />
 
 ## Installation
 
