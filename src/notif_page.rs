@@ -673,7 +673,7 @@ thread_local!(static PEEKING: Cell<bool> = const { Cell::new(false) });
 // Between the eyes and the gear
 fn peek_rect(width: f32) -> [f32; 4] {
     let x = width / 2.0 + 44.0;
-    [x, 8.0, width - PAD - 34.0 - x, 28.0]
+    [x, 8.0, width - PAD - 66.0 - x, 28.0]
 }
 
 pub fn peeking() -> bool {

@@ -283,7 +283,7 @@ pub fn panel(
         0xC7BFD6,
         [gx, 9.0, gx + 26.0, 35.0],
     );
-
+    crate::header::draw(target, brush, fonts, width, alpha);
     // compact dock
     let start = (width - DOCK) / 2.0;
     fill(

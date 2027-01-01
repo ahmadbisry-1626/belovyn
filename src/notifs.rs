@@ -1,4 +1,4 @@
-use crate::{banners, media, prefs};
+use crate::{banners, media, prefs, shelf::load_icon_sized};
 use std::{
     collections::{HashMap, HashSet},
     sync::{
@@ -15,11 +15,15 @@ use windows::{
     },
     Win32::{
         Foundation::{HWND, LPARAM, WPARAM},
-        System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+        System::{
+            Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize},
+            WinRT::{RO_INIT_MULTITHREADED, RoInitialize},
+        },
         UI::WindowsAndMessaging::{PostMessageW, WM_APP},
     },
     core::Result,
 };
+use winreg::{RegKey, enums::HKEY_CURRENT_USER};
 
 pub const WM_NOTIF: u32 = WM_APP + 3;
 const KEEP: usize = 50;
@@ -144,6 +148,69 @@ fn allowed(listener: &UserNotificationListener) -> bool {
 
 type Icons = HashMap<String, Option<Arc<Vec<u8>>>>;
 
+// Apps without a Start menu entry often list their icon here
+fn registered_icon(app_id: &str) -> Option<String> {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(format!(r"Software\Classes\AppUserModelId\{app_id}"))
+        .and_then(|key| key.get_value("IconUri"))
+        .ok()
+}
+
+// Close to the size on screen, so drawing it barely has to rescale
+const ICON_PX: usize = 48;
+
+// The Windows shell icon as ICON_PX squared. It wants its own single-threaded COM.
+fn shell_icon(path: String) -> Option<Vec<u8>> {
+    let worker = thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // ask for a big one and shrink it ourselves, for smooth edges
+        let icon = load_icon_sized(&path, 256).ok();
+        CoUninitialize();
+        icon
+    });
+    let mut icon = worker.join().ok()??;
+    let (w, h) = (icon.width as usize, icon.height as usize);
+    if w == 0 || h == 0 {
+        return None;
+    }
+
+    // Direct2D wants premultiplied alpha, and some icons come without it
+    if icon
+        .pixels
+        .chunks_exact(4)
+        .any(|p| p[..3].iter().any(|&c| c > p[3]))
+    {
+        for p in icon.pixels.chunks_exact_mut(4) {
+            let a = u32::from(p[3]);
+            for c in &mut p[..3] {
+                *c = (u32::from(*c) * a / 255) as u8;
+            }
+        }
+    }
+
+    // each new pixel is the average of the block it covers
+    let mut pixels = Vec::with_capacity(ICON_PX * ICON_PX * 4);
+    for y in 0..ICON_PX {
+        let top = y * h / ICON_PX;
+        let bottom = ((y + 1) * h / ICON_PX).max(top + 1);
+        for x in 0..ICON_PX {
+            let left = x * w / ICON_PX;
+            let right = ((x + 1) * w / ICON_PX).max(left + 1);
+            let mut sum = [0u32; 4];
+            for row in top..bottom {
+                for p in icon.pixels[(row * w + left) * 4..(row * w + right) * 4].chunks_exact(4) {
+                    for (total, &c) in sum.iter_mut().zip(p) {
+                        *total += u32::from(c);
+                    }
+                }
+            }
+            let count = ((bottom - top) * (right - left)) as u32;
+            pixels.extend(sum.map(|total| (total / count) as u8));
+        }
+    }
+    Some(pixels)
+}
+
 fn read(n: &UserNotification, icons: &mut Icons) -> Result<Item> {
     let info = n.AppInfo()?;
     let display = info.DisplayInfo()?;
@@ -151,14 +218,17 @@ fn read(n: &UserNotification, icons: &mut Icons) -> Result<Item> {
     let icon = icons
         .entry(app_id.clone())
         .or_insert_with(|| {
-            let logo = display.GetLogo(Size {
-                Width: 48.0,
-                Height: 48.0,
-            });
-            let stream = logo.and_then(|l| l.OpenReadAsync()).and_then(|op| op.get());
-            stream
-                .and_then(|s| media::decode_square(&s))
-                .ok()
+            // the Start menu icon, then the toast logo, then the registered icon file
+            shell_icon(format!(r"shell:AppsFolder\{app_id}"))
+                .or_else(|| {
+                    let logo = display.GetLogo(Size {
+                        Width: 48.0,
+                        Height: 48.0,
+                    });
+                    let stream = logo.and_then(|l| l.OpenReadAsync()).and_then(|op| op.get());
+                    stream.and_then(|s| media::decode_square(&s)).ok()
+                })
+                .or_else(|| shell_icon(registered_icon(&app_id)?))
                 .map(Arc::new)
         })
         .clone();

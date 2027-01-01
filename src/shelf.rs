@@ -185,13 +185,16 @@ pub fn animating() -> bool {
     MOVING.get() || DRAGGING.get()
 }
 
-// The same icon or thumbnail Explorer shows
 pub(crate) fn load_icon(path: &str) -> Result<Icon> {
+    load_icon_sized(path, ICON)
+}
+
+pub(crate) fn load_icon_sized(path: &str, size: i32) -> Result<Icon> {
     let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
     unsafe {
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
-        let bitmap = factory.GetImage(SIZE { cx: ICON, cy: ICON }, SIIGBF_RESIZETOFIT)?;
+        let bitmap = factory.GetImage(SIZE { cx: size, cy: size }, SIIGBF_RESIZETOFIT)?;
 
         let mut shape = BITMAP::default();
         GetObjectW(

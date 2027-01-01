@@ -171,11 +171,18 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
 
     if OPEN.get().is_some() {
         if x < 90.0 && (86.0..108.0).contains(&y) {
+            if OPEN.get() == Some(0) {
+                if sysmon::back() {
+                    return;
+                }
+                sysmon::close();
+            }
             timers::finish();
             notes::finish();
             OPEN.set(None);
         } else {
             match OPEN.get() {
+                Some(0) => sysmon::click(x, y, width),
                 Some(1) => clipboard::click(x, y, width),
                 Some(2) => notes::click(x, y, width),
                 Some(3) => timers::click(x, y, width),
@@ -219,6 +226,18 @@ pub fn key(c: char) -> bool {
     }
 }
 
+pub fn samples_cpu() -> bool {
+    matches!(OPEN.get(), None | Some(0))
+}
+
+pub fn show_monitor() {
+    OPEN.set(Some(0));
+    sysmon::sample();
+}
+
+pub fn system_open() -> bool {
+    OPEN.get() == Some(0)
+}
 pub fn notes_open() -> bool {
     OPEN.get() == Some(2)
 }
