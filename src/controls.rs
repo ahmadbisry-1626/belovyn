@@ -98,6 +98,7 @@ thread_local! {
     static MIC: Cell<Option<bool>> = const { Cell::new(None) }; // watched even when closed
     static QUIET: Cell<Option<bool>> = const { Cell::new(None) }; // do not disturb, watched
     static DRAGGING: Cell<Option<usize>> = const { Cell::new(None) }; // 0 = volume, 1 = brightness
+    static TAP: Cell<Option<f32>> = const { Cell::new(None) }; // where the speaker icon was pressed
     static ENUMERATOR: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) };
     static KNOWN_BUF: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
     static UTF16_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
@@ -176,13 +177,14 @@ fn note_dnd(now: Option<bool>) -> bool {
 
 pub fn watch() -> bool {
     let mic = watch_mic();
-    let dnd_now = toggles::dnd();
-    let dnd = if system::fullscreen_recently() {
+    let dnd = if crate::screenshot::overlay_recently() || crate::eyedropper::overlay_recently() {
+        false // leave QUIET alone, this DND is Windows reacting to our overlay
+    } else if system::fullscreen_recently() {
         // Sync quietly while entering/leaving fullscreen so Windows auto-DND doesn't trigger the mask
-        QUIET.set(dnd_now);
+        QUIET.set(toggles::dnd());
         false
     } else {
-        note_dnd(dnd_now)
+        note_dnd(toggles::dnd())
     };
     let device = watch_devices();
     mic || dnd || device
@@ -755,13 +757,15 @@ fn slide(i: usize, y: f32) {
 
 pub fn press(x: f32, y: f32) -> bool {
     DRAGGING.set(None); // in case the last drag ended off the island
+    TAP.set(None);
     let hit = (0..2).find(|&i| contains(jar_rect(i), x, y));
     let Some(i) = hit else { return false };
-    // the speaker icon mutes instead of sliding
-    if i == 0 && y >= TOP + BODY_H - 40.0 {
-        toggle_mute();
+    DRAGGING.set(Some(i));
+    // on the speaker icon, wait to see if this is a tap or a drag
+    let [left, top, w, h] = jar_rect(i);
+    if i == 0 && contains([left + w / 2.0 - 18.0, top + h - 40.0, 36.0, 32.0], x, y) {
+        TAP.set(Some(y));
     } else {
-        DRAGGING.set(Some(i));
         slide(i, y);
     }
     true
@@ -771,13 +775,24 @@ pub fn drag(y: f32) -> bool {
     let Some(i) = DRAGGING.get() else {
         return false;
     };
+    if let Some(start) = TAP.get() {
+        // a little hand shake still counts as a tap
+        if (y - start).abs() < 4.0 {
+            return false;
+        }
+        TAP.set(None);
+    }
     slide(i, y);
     true
 }
 
 // True if a jar was being dragged, so the click doesn't count twice
 pub fn release() -> bool {
-    DRAGGING.take().is_some()
+    let held = DRAGGING.take().is_some();
+    if TAP.take().is_some() && held {
+        toggle_mute();
+    }
+    held
 }
 
 pub fn click(x: f32, y: f32, width: f32) {
@@ -1054,15 +1069,17 @@ pub fn draw(
         [x + 56.0, y + 28.0, words, 14.0],
     );
 
-    // equalizer
-    let beat = fx::energy(playing).min(1.0);
-    let time = fx::seconds();
-    for i in 0..4 {
-        let n = i as f32;
-        let swing = (time * (5.0 + n * 1.3) + n).sin().abs();
-        let tall = 4.0 + 16.0 * swing * beat;
-        let bar = [x + w - 42.0 + 7.0 * n, cy - tall / 2.0, 4.0, tall];
-        fill(bar, 2.0, LILAC);
+    // equalizer, only while something is playing
+    if playing {
+        let beat = fx::energy(playing).min(1.0);
+        let time = fx::seconds();
+        for i in 0..4 {
+            let n = i as f32;
+            let swing = (time * (5.0 + n * 1.3) + n).sin().abs();
+            let tall = 4.0 + 16.0 * swing * beat;
+            let bar = [x + w - 42.0 + 7.0 * n, cy - tall / 2.0, 4.0, tall];
+            fill(bar, 2.0, LILAC);
+        }
     }
 
     // toggles

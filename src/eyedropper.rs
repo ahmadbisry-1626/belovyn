@@ -2,6 +2,7 @@ use crate::ui::{rgba, rounded, utf16};
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -60,6 +61,12 @@ thread_local! {
     static CURSOR: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     static CELLS: Cell<i32> = const { Cell::new(15) }; // pixels across, always odd
     static FORMAT: Cell<usize> = const { Cell::new(0) };
+    static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+// Windows may switch DND on by itself while our overlay covers the screen
+pub fn overlay_recently() -> bool {
+    OVERLAY.get() != 0 || CLOSED.get().is_some_and(|t| t.elapsed().as_secs() < 3)
 }
 
 pub fn init(owner: HWND) {
@@ -480,6 +487,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPA
                 let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             }
             (WM_DESTROY, _) => {
+                CLOSED.set(Some(Instant::now()));
                 OVERLAY.set(0);
                 SHOT.take();
             }

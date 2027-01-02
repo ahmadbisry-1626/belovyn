@@ -1,8 +1,8 @@
 use crate::{
-    calculator, clipboard, eyedropper, fx, notes, pen, sysmon, timers,
+    calculator, clipboard, eyedropper, fx, notes, pen, screenshot, strip, sysmon, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
-use std::cell::Cell;
+use std::{cell::Cell, time::Instant};
 use windows::Win32::{
     Foundation::LPARAM,
     Graphics::{
@@ -15,34 +15,78 @@ use windows_numerics::Matrix3x2;
 const PAD: f32 = 16.0;
 const GAP: f32 = 8.0;
 const TOP: f32 = 92.0;
-const TILE_W: f32 = 84.66; // 6 tiles + 5 gaps = 548
+const TILE_W: f32 = 71.43; // 7 tiles + 6 gaps = 548
+const SWAP_MS: f32 = 220.0;
+const SLIDE: f32 = 24.0;
 const TILE_H: f32 = 100.0;
 const BAR_Y: f32 = TOP + TILE_H + GAP;
 const BAR_H: f32 = 44.0;
 
 const SURFACE: u32 = 0x2B2635;
 const INK: u32 = 0xFFF6FA;
-const MUTED: u32 = 0x9A93A8;
-const ACCENT_SYSTEM: u32 = 0x9DF3C4; // mint
-const ACCENT_RAM: u32 = 0xA6DAFF; // baby blue
-const ACCENT_WARN: u32 = 0xF08A70; // above 85%
 
-const APPS: [(&str, &str, u32); 6] = [
+const APPS: [(&str, &str, u32); 7] = [
     ("Clipboard", "\u{E77F}", 0xE5A000), // amber
     ("Notes", "\u{E70B}", 0xFA7060),     // coral
     ("Timer", "\u{E916}", 0x3B8CF5),     // blue
     ("Calc", "\u{E8EF}", 0x8B5CF6),      // violet
     ("Pick", "\u{EF3C}", 0xE8559B),      // pink
     ("Draw", "\u{E70F}", 0x14B8A6),      // teal
+    ("Capture", "\u{E722}", 0x5A9E3F),   // green
 ];
 
-thread_local!(static OPEN: Cell<Option<usize>> = const { Cell::new(None) });
+thread_local! {
+    static OPEN: Cell<Option<usize>> = const { Cell::new(None) };
+    // (showing the capture picker, when it last changed)
+    static PICK: Cell<(bool, Option<Instant>)> = const { Cell::new((false, None)) };
+}
+
+fn picking() -> bool {
+    PICK.get().0
+}
+
+fn set_picking(on: bool) {
+    PICK.set((on, Some(Instant::now())));
+}
+
+pub fn reset() {
+    PICK.set((false, None));
+}
+
+fn swap_time() -> f32 {
+    let ms = if crate::prefs::read(|p| p.animations) {
+        SWAP_MS
+    } else {
+        1.0
+    };
+    PICK.get()
+        .1
+        .map_or(1.0, |s| (s.elapsed().as_secs_f32() * 1000.0 / ms).min(1.0))
+}
+
+// 0 = tool tiles, 1 = capture picker
+fn pick_amount() -> f32 {
+    let ease = 1.0 - (1.0 - swap_time()).powi(3);
+    if picking() { ease } else { 1.0 - ease }
+}
+
+pub fn animating() -> bool {
+    swap_time() < 1.0 || strip::animating()
+}
+
+// back button, full screen, window, select area
+fn pick_rect(index: usize) -> [f32; 4] {
+    match index {
+        0 => [PAD, TOP, 44.0, TILE_H],
+        _ => [PAD + 52.0 + 168.0 * (index - 1) as f32, TOP, 160.0, TILE_H],
+    }
+}
 
 // 0 = system bar, 1..=6 = app tiles
 fn tile_rect(index: usize) -> (f32, f32, f32, f32) {
     match index {
         0 => (PAD, BAR_Y, 548.0, BAR_H),
-        1..=6 => (
+        1..=7 => (
             PAD + (TILE_W + GAP) * (index - 1) as f32,
             TOP,
             TILE_W,
@@ -95,9 +139,19 @@ pub fn draw(
     };
 
     // apps
-    for (i, (label, glyph, accent)) in APPS.into_iter().enumerate() {
+    let t = pick_amount();
+    unsafe { brush.SetOpacity(1.0 - t) };
+    for (i, (label, glyph, accent)) in APPS.into_iter().enumerate().filter(|_| t < 1.0) {
         let (x, y, w, h) = tile_rect(i + 1);
-        let zone = fx::zone([x, y, w, h]);
+        let x = x - SLIDE * t;
+        let zone = if picking() {
+            fx::Hot {
+                amount: 0.0,
+                rect: [x, y, w, h],
+            }
+        } else {
+            fx::zone([x, y, w, h])
+        };
         let hot = zone.amount > 0.0;
         fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
         // hairline edge, like your reference
@@ -130,39 +184,41 @@ pub fn draw(
         text(label, &fonts.body, color, [x, y + 70.0, w, 20.0]);
     }
 
-    // system bar
-    let (x, y, w, h) = tile_rect(0);
-    let zone = fx::zone([x, y, w, h]);
-    let hot = zone.amount > 0.0;
-    fill(zone.rect, 16.0, SURFACE, if hot { 1.0 } else { 0.6 });
-
-    let (cpu, ram) = sysmon::summary();
-    let half = (w - 28.0) / 2.0;
-    for (i, (name, pct, accent)) in [("CPU", cpu, ACCENT_SYSTEM), ("RAM", ram, ACCENT_RAM)]
-        .into_iter()
-        .enumerate()
-    {
-        let sx = x + half * i as f32;
-        let bar = half - 100.0;
-        let color = if pct > 85.0 { ACCENT_WARN } else { accent };
-        text(name, &fonts.mini_label, MUTED, [sx + 12.0, y, 34.0, h]);
-        fill([sx + 52.0, y + 19.0, bar, 6.0], 3.0, 0xFFFFFF, 0.1);
-        let filled = (bar * (pct / 100.0).clamp(0.0, 1.0)).max(6.0);
-        fill([sx + 52.0, y + 19.0, filled, 6.0], 3.0, color, 1.0);
-        text(
-            &format!("{pct:.0}%"),
-            &fonts.body,
-            INK,
-            [sx + 56.0 + bar, y, 42.0, h],
-        );
+    // capture picker
+    if t > 0.0 {
+        unsafe { brush.SetOpacity(t) };
+        let cards = [
+            ("", "\u{E72B}"),
+            ("Full screen", "\u{E7F4}"),
+            ("Window", "\u{E737}"),
+            ("Select area", "\u{E7A8}"),
+        ];
+        for (i, (label, glyph)) in cards.into_iter().enumerate() {
+            let [x, y, w, h] = pick_rect(i);
+            let rect = [x + SLIDE * (1.0 - t), y, w, h];
+            let zone = if picking() {
+                fx::zone(rect)
+            } else {
+                fx::Hot { amount: 0.0, rect }
+            };
+            let hot = zone.amount > 0.0;
+            fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
+            let [x, y, w, h] = rect;
+            if label.is_empty() {
+                text(glyph, &fonts.icon_centered, INK, rect);
+                continue;
+            }
+            let badge = [x + (w - 44.0) / 2.0, y + 17.0, 44.0, 44.0];
+            fill(badge, 22.0, 0x5A9E3F, 1.0);
+            text(glyph, &fonts.icon_centered, 0xFFFFFF, badge);
+            text(label, &fonts.body, INK, [x, y + 70.0, w, h - 80.0]);
+        }
     }
-    let chevron = if hot { INK } else { MUTED };
-    text(
-        "\u{E76C}",
-        &fonts.icon_centered,
-        chevron,
-        [x + w - 28.0, y, 20.0, h],
-    );
+    unsafe { brush.SetOpacity(1.0) };
+
+    // live strip
+    let (x, y, w, h) = tile_rect(0);
+    strip::draw(target, brush, fonts, [x, y, w, h], alpha);
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
@@ -193,23 +249,53 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         return;
     }
 
-    let hit = (0..7).find(|&i| {
+    if picking() && y < BAR_Y {
+        let found = (0..4).find(|&i| {
+            let [left, top, w, h] = pick_rect(i);
+            (left..left + w).contains(&x) && (top..top + h).contains(&y)
+        });
+        match found {
+            Some(0) => set_picking(false),
+            Some(i) => {
+                reset();
+                screenshot::request(match i {
+                    1 => screenshot::Mode::Full,
+                    2 => screenshot::Mode::Window,
+                    _ => screenshot::Mode::Area,
+                });
+            }
+            None => {}
+        }
+        return;
+    }
+
+    let hit = (0..8).find(|&i| {
         let (left, top, w, h) = tile_rect(i);
         (left..left + w).contains(&x) && (top..top + h).contains(&y)
     });
 
     if let Some(i) = hit {
         match i {
+            0 => {
+                let (left, top, w, h) = tile_rect(0);
+                match strip::click(x, [left, top, w, h]) {
+                    Some(2) => {
+                        OPEN.set(Some(2));
+                        notes::open_latest();
+                    }
+                    Some(3) => show_timer(),
+                    page => OPEN.set(page),
+                }
+                return;
+            }
             5 => return eyedropper::start(),
             6 => return pen::start(),
+            7 => return set_picking(true),
             _ => {}
         }
         OPEN.set(Some(i));
         if i == 2 {
             notes::enter();
-        }
-        if i == 0 {
-            sysmon::sample();
         }
     }
 }
@@ -227,7 +313,7 @@ pub fn key(c: char) -> bool {
 }
 
 pub fn samples_cpu() -> bool {
-    matches!(OPEN.get(), None | Some(0))
+    OPEN.get() == Some(0)
 }
 
 pub fn show_monitor() {
@@ -270,10 +356,8 @@ pub fn tick() -> bool {
             sysmon::sample();
             true
         }
-        None => {
-            sysmon::sample_quick();
-            true
-        }
+        // redraw each second only while a countdown is ticking
+        None => timers::strip().is_some_and(|t| t.1),
         _ => false,
     }
 }

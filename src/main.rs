@@ -23,9 +23,11 @@ mod notifs;
 mod pen;
 mod prefs;
 mod screen_page;
+mod screenshot;
 mod screentime;
 mod settings;
 mod shelf;
+mod strip;
 mod sysmon;
 mod system;
 mod timers;
@@ -162,6 +164,7 @@ impl App {
         todo::finish();
         if tab != 0 {
             sysmon::close();
+            tools::reset();
         }
         self.tab = tab;
         if tab == 8 {
@@ -210,6 +213,7 @@ impl App {
             todo::finish();
             sysmon::close();
             gpu::close();
+            tools::reset();
             self.fit(hwnd);
         }
         self.open.go(to);
@@ -271,6 +275,7 @@ impl App {
             || (self.open.value > 0.0 && self.tab == 7 && todo::animating())
             || notif_page::animating()
             || notes::animating()
+            || tools::animating()
             || fx::animating();
 
         if !moving && self.blink.is_none() {
@@ -552,10 +557,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                         }
                     }
                     app.fit(hwnd);
-                    if notes::animating() {
+                    if notes::animating() || tools::animating() {
                         animate(hwnd);
                     }
                     app.render(hwnd);
+                    if screenshot::pending() {
+                        // collapse first, capture once it's closed
+                        system::stop_hover(hwnd);
+                        app.set_hover(hwnd, None);
+                        app.dismissed = Some(Instant::now());
+                        app.set_open(hwnd, 0.0);
+                        unsafe {
+                            SetTimer(Some(hwnd), screenshot::TIMER, OPEN_MS as u32 + 20, None)
+                        };
+                    }
                     handled = true;
                 } else if app.tab == 3 && app.open.value >= 0.9 {
                     shelf::click(lp, app.canvas.scale(), app.width());
@@ -677,6 +692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARDUPDATE => {
             clipboard::capture();
             eyes::wink();
+            animate(hwnd);
             with_app(|app| app.render(hwnd));
         }
         WM_TIMER if wp.0 == notch::LYRIC => with_app(|app| app.render(hwnd)),
@@ -763,6 +779,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if notes::flush() && app.tab == 0 && tools::notes_open() {
                 app.render(hwnd);
             }
+        }),
+        WM_TIMER if wp.0 == screenshot::TIMER => screenshot::run(),
+        screenshot::WM_SHOT => with_app(|app| {
+            screenshot::notify(wp, lp);
+            eyes::wink();
+            animate(hwnd);
+            app.render(hwnd);
         }),
         WM_TIMER if wp.0 == OPEN_SETTINGS => {
             unsafe {
@@ -890,6 +913,7 @@ fn main() -> Result<()> {
         todo::start(hwnd);
         dragdrop::register(hwnd)?;
         eyedropper::init(hwnd);
+        screenshot::init(hwnd);
         let _ =
             windows::Win32::System::Console::SetConsoleCtrlHandler(Some(on_console_close), true);
         banners::apply();

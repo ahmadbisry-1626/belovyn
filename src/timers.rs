@@ -753,3 +753,23 @@ pub fn click(x: f32, y: f32, width: f32) {
     }
     book_alarm();
 }
+
+// (time, running, part left) while the countdown is in use
+pub fn strip() -> Option<(String, bool, f32)> {
+    let clock = COUNTDOWN.get();
+    (clock.running() || !clock.elapsed().is_zero()).then(|| {
+        let left = remaining().as_secs_f32() / LENGTH.get().as_secs_f32();
+        (
+            clock_text(countdown_secs()),
+            clock.running(),
+            left.clamp(0.0, 1.0),
+        )
+    })
+}
+
+pub fn toggle_countdown() {
+    let mut clock = COUNTDOWN.get();
+    clock.toggle();
+    COUNTDOWN.set(clock);
+    book_alarm();
+}
