@@ -1,6 +1,6 @@
 <div align="center">
 
-<img width="100" alt="Belovyn icon" src="https://github.com/user-attachments/assets/0c98574b-4072-4580-903b-e90f1eab40af" />
+<img width="100" alt="Belovyn icon" src="https://github.com/user-attachments/assets/698400ab-1153-4453-95a3-02c39e2cec11" />
 
 # Belovyn
 
