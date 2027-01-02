@@ -286,16 +286,29 @@ pub fn live() -> Option<Live> {
     (timer.is_some() || stopwatch.is_some()).then_some(Live { timer, stopwatch })
 }
 
-// A solid round track with a smooth arc on top, starting at 12 o'clock (for the notch)
 pub fn ring(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    center: (f32, f32),
+    radius: f32,
+    progress: f32,
+    alpha: f32,
+    color: u32,
+) {
+    ring_stroke(target, brush, center, radius, progress, alpha, color, 2.6);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn ring_stroke(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
     (cx, cy): (f32, f32),
     radius: f32,
     progress: f32,
     alpha: f32,
+    color: u32,
+    stroke: f32,
 ) {
-    const STROKE: f32 = 2.6;
     let p = progress.clamp(0.0, 1.0);
     let circle = D2D1_ELLIPSE {
         point: Vector2 { X: cx, Y: cy },
@@ -304,15 +317,15 @@ pub fn ring(
     };
     unsafe {
         // faint full track
-        brush.SetColor(&rgba(BLUE, 0.18 * alpha));
-        target.DrawEllipse(&circle, brush, STROKE, None);
+        brush.SetColor(&rgba(color, 0.18 * alpha));
+        target.DrawEllipse(&circle, brush, stroke, None);
 
         if p <= 0.001 {
             return;
         }
-        brush.SetColor(&rgba(BLUE, alpha));
+        brush.SetColor(&rgba(color, alpha));
         if p >= 0.999 {
-            target.DrawEllipse(&circle, brush, STROKE, None);
+            target.DrawEllipse(&circle, brush, stroke, None);
             return;
         }
 
@@ -366,7 +379,7 @@ pub fn ring(
                 };
                 *slot = factory.CreateStrokeStyle(&props, None).ok();
             }
-            target.DrawGeometry(&path, brush, STROKE, slot.as_ref());
+            target.DrawGeometry(&path, brush, stroke, slot.as_ref());
         });
     }
 }

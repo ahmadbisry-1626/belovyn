@@ -66,6 +66,7 @@ struct Item {
     caption: Option<(f32, IDWriteTextLayout)>,
     added: Option<Instant>,
     lift: f32, // 0 = resting, 1 = hovered
+    at: Option<f32>,
 }
 
 impl Item {
@@ -82,6 +83,7 @@ impl Item {
             caption: None,
             added: None,
             lift: 0.0,
+            at: None,
         }
     }
 
@@ -108,6 +110,66 @@ thread_local! {
     static DRAGGING: Cell<bool> = const { Cell::new(false) };
     static MOVING: Cell<bool> = const { Cell::new(false) };
     static DRAWN: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy)]
+struct Held {
+    index: usize,
+    start: f32, // where the press began
+    grab: f32,  // distance from the tile's left edge
+    moved: bool,
+}
+
+thread_local!(static HELD: Cell<Option<Held>> = const { Cell::new(None) });
+
+pub fn press(x: f32, y: f32, width: f32) {
+    HELD.set(None);
+    if !(TOP - 4.0..TOP + TALL).contains(&y) || !(PAD..width - PAD).contains(&x) {
+        return;
+    }
+    let w = tile_width(width);
+    let place = (x - PAD) / (w + GAP) + SLIDE.get();
+    let index = place as usize;
+    let grab = (place - index as f32) * (w + GAP);
+    let on_button = y < TOP + 22.0 && (grab <= 26.0 || grab >= w - 26.0);
+    if grab <= w && !on_button && index < ITEMS.with_borrow(Vec::len) {
+        HELD.set(Some(Held {
+            index,
+            start: x,
+            grab,
+            moved: false,
+        }));
+    }
+}
+
+pub fn drag(x: f32, width: f32) -> bool {
+    let Some(mut held) = HELD.get() else {
+        return false;
+    };
+    held.moved |= (x - held.start).abs() > 6.0;
+    if held.moved {
+        let w = tile_width(width);
+        let place = (x - held.grab + w / 2.0 - PAD) / (w + GAP) + SLIDE.get();
+        ITEMS.with_borrow_mut(|items| {
+            let to = (place.max(0.0) as usize).min(items.len().saturating_sub(1));
+            if to != held.index && held.index < items.len() {
+                let item = items.remove(held.index);
+                items.insert(to, item);
+                held.index = to;
+            }
+        });
+    }
+    HELD.set(Some(held));
+    held.moved
+}
+
+// True if a tile was dragged, so it doesn't also open
+pub fn release() -> bool {
+    let moved = HELD.take().is_some_and(|h| h.moved);
+    if moved {
+        ITEMS.with_borrow(|items| save(items));
+    }
+    moved
 }
 
 fn file() -> Option<PathBuf> {
@@ -515,13 +577,34 @@ pub fn draw(
     unsafe { target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
 
     ITEMS.with_borrow_mut(|items| {
-        for (i, item) in items.iter_mut().enumerate() {
-            let x = PAD + (i as f32 - slide) * (w + GAP);
+        let held = HELD.get().filter(|h| h.moved && h.index < items.len());
+        // the carried tile is drawn last, so it stays on top
+        let carried_index = held.map(|h| h.index);
+        let order = (0..items.len())
+            .filter(|&i| Some(i) != carried_index)
+            .chain(carried_index);
+        for i in order {
+            let item = &mut items[i];
+            let carried = held.is_some_and(|h| h.index == i);
+            let slot = i as f32;
+            let mut at = item.at.unwrap_or(slot);
+            if let Some(h) = held.filter(|_| carried) {
+                at = (mx - h.grab - PAD) / (w + GAP) + slide;
+            } else {
+                at += (slot - at) * ease;
+                if (slot - at).abs() < 0.005 {
+                    at = slot;
+                }
+            }
+            item.at = Some(at);
+            moving |= carried || at != slot;
+            let x = PAD + (at - slide) * (w + GAP);
             if x + w < PAD || x > right {
                 continue;
             }
-            let over = (x..x + w).contains(&mx) && (TOP - 4.0..TOP + TALL).contains(&my);
-            let lift_to = if over { 1.0 } else { 0.0 };
+            let over =
+                held.is_none() && (x..x + w).contains(&mx) && (TOP - 4.0..TOP + TALL).contains(&my);
+            let lift_to = if over || carried { 1.0 } else { 0.0 };
             item.lift += (lift_to - item.lift) * ease;
             if (lift_to - item.lift).abs() < 0.01 {
                 item.lift = lift_to;

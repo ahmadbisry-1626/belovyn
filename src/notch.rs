@@ -1,5 +1,5 @@
 use crate::{
-    animate, lyrics, media, media_page, notifs, timers,
+    animate, controls, lyrics, media, media_page, notifs, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::{
@@ -27,6 +27,14 @@ const TEXT_X: f32 = 54.0;
 const CHROME: f32 = 111.0; // cover, eyes and padding around the text
 const RESIZE_MS: f32 = 380.0;
 const SWAP_MS: f32 = 260.0;
+const FILL_DELAY: f32 = 0.25; // let the notch open first
+const FILL_S: f32 = 0.9;
+
+fn filling() -> bool {
+    controls::connected()
+        .and_then(|c| c.filled_at)
+        .is_some_and(|t| t.elapsed().as_secs_f32() < FILL_DELAY + FILL_S)
+}
 
 type Size = (f32, f32);
 
@@ -70,7 +78,7 @@ fn swap_progress() -> f32 {
 }
 
 pub fn animating() -> bool {
-    progress(SIZE.get().2, RESIZE_MS) < 1.0 || swap_progress() < 1.0
+    progress(SIZE.get().2, RESIZE_MS) < 1.0 || swap_progress() < 1.0 || filling()
 }
 
 // 0 = idle eyes only, 1 = showing something
@@ -188,11 +196,17 @@ fn measure(fonts: &Fonts, content: &Content) -> f32 {
 
 // Called before each frame: picks the size and books the next lyric line
 pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
-    let clock = timers::live().filter(|_| notifs::state().alert().is_none());
+    let quiet = notifs::state().alert().is_none();
+    let device = controls::connected().filter(|_| quiet);
+    let clock = timers::live().filter(|_| quiet && device.is_none());
+    if filling() {
+        animate(hwnd);
+    }
     let wanted = match clock {
         // fixed widths, so the notch doesn't wobble every second
         Some(live) if live.timer.is_some() && live.stopwatch.is_some() => (232.0, LOW),
         Some(_) => (MIN, LOW),
+        None if device.is_some() => (280.0, HIGH),
         None => match content(false) {
             Some(c) => {
                 let changed = SWAP.with_borrow(|s| s.0 != c.bottom);
@@ -249,6 +263,12 @@ pub fn draw(
 ) {
     let alpha = (1.0 - open * 3.0).clamp(0.0, 1.0) * mix();
     if alpha == 0.0 {
+        return;
+    }
+    if notifs::state().alert().is_none()
+        && let Some(device) = controls::connected()
+    {
+        draw_device(target, brush, fonts, &device, width, alpha);
         return;
     }
     if notifs::state().alert().is_none()
@@ -334,6 +354,76 @@ pub fn draw(
     put(&content.bottom, &fonts.label, 0xFFF6FA, ease, y, 19.0);
 }
 
+fn draw_device(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    fonts: &Fonts,
+    device: &controls::Connected,
+    width: f32,
+    alpha: f32,
+) {
+    let (cx, cy) = (30.0, height() / 2.0);
+    let icon: &[u16] = if device.headphones {
+        &[0xE7F6]
+    } else {
+        &[0xE7F5]
+    };
+    unsafe {
+        brush.SetColor(&rgba(0xFFF6FA, alpha));
+        target.DrawText(
+            icon,
+            &fonts.icon_centered,
+            &rounded(cx - 14.0, cy - 14.0, 28.0, 28.0, 14.0).rect,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+
+    let t = if crate::prefs::read(|p| p.animations) {
+        device.filled_at.map_or(0.0, |s| {
+            ((s.elapsed().as_secs_f32() - FILL_DELAY) / FILL_S).clamp(0.0, 1.0)
+        })
+    } else {
+        1.0
+    };
+    let shown = f32::from(device.battery.unwrap_or(0)) * (1.0 - (1.0 - t).powi(3));
+    let color = if device.battery.is_some_and(|l| l <= 20) {
+        0xF08A70
+    } else {
+        0x9DF3C4
+    };
+    if device.battery.is_some() {
+        timers::ring_stroke(
+            target,
+            brush,
+            (cx, cy),
+            17.0,
+            shown / 100.0,
+            alpha,
+            color,
+            4.0,
+        );
+    }
+
+    let w = width - TEXT_X - 53.0;
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, y: f32| {
+        if let Some(layout) = line(fonts, s, format, w, 16.0) {
+            unsafe {
+                brush.SetColor(&rgba(color, alpha));
+                let origin = Vector2 { X: TEXT_X, Y: y };
+                target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+            }
+        }
+    };
+    text(&device.name, &fonts.label, 0xFFF6FA, cy - 17.0);
+    let note = match device.battery {
+        Some(_) => format!("{shown:.0}% battery"),
+        None => "Connected".to_string(),
+    };
+    text(&note, &fonts.tile_title, 0xC7BFD6, cy + 1.0);
+}
+
 fn draw_clock(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -359,7 +449,15 @@ fn draw_clock(
         );
     };
     if let Some((line, progress)) = &live.timer {
-        timers::ring(target, brush, (28.0, 22.5), 9.0, *progress, alpha);
+        timers::ring(
+            target,
+            brush,
+            (28.0, 22.5),
+            9.0,
+            *progress,
+            alpha,
+            timers::BLUE,
+        );
         text(line, &fonts.body, timers::BLUE, 44.0, 48.0);
     }
     if let Some(line) = &live.stopwatch {
