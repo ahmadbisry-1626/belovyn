@@ -1,7 +1,7 @@
 // Quick Control: volume, output, brightness, stay awake and microphone
 use crate::{
     eyes, fx, system, timers, toggles,
-    ui::{Fonts, rgba, rounded, utf16},
+    ui::{Fonts, rgba, rounded},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -69,7 +69,7 @@ const CORAL: u32 = 0xF08A70;
 static BRIGHTNESS: AtomicI32 = AtomicI32::new(-1);
 static WORKER: OnceLock<Sender<Job>> = OnceLock::new();
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Audio {
     volume: f32,
     muted: bool,
@@ -98,15 +98,23 @@ thread_local! {
     static MIC: Cell<Option<bool>> = const { Cell::new(None) }; // watched even when closed
     static QUIET: Cell<Option<bool>> = const { Cell::new(None) }; // do not disturb, watched
     static DRAGGING: Cell<Option<usize>> = const { Cell::new(None) }; // 0 = volume, 1 = brightness
+    static ENUMERATOR: RefCell<Option<IMMDeviceEnumerator>> = const { RefCell::new(None) };
+    static KNOWN_BUF: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static UTF16_BUF: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
 // ---------- audio ----------
 
 fn devices() -> Option<IMMDeviceEnumerator> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // no-op after the first
-        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()
-    }
+    ENUMERATOR.with_borrow_mut(|slot| {
+        if slot.is_none() {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED); // no-op after the first
+                *slot = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+            }
+        }
+        slot.clone()
+    })
 }
 
 fn endpoint(flow: EDataFlow, role: ERole) -> Option<IAudioEndpointVolume> {
@@ -168,7 +176,14 @@ fn note_dnd(now: Option<bool>) -> bool {
 
 pub fn watch() -> bool {
     let mic = watch_mic();
-    let dnd = !system::fullscreen_recently() && note_dnd(toggles::dnd());
+    let dnd_now = toggles::dnd();
+    let dnd = if system::fullscreen_recently() {
+        // Sync quietly while entering/leaving fullscreen so Windows auto-DND doesn't trigger the mask
+        QUIET.set(dnd_now);
+        false
+    } else {
+        note_dnd(dnd_now)
+    };
     let device = watch_devices();
     mic || dnd || device
 }
@@ -400,7 +415,7 @@ fn active_outputs() -> u32 {
 }
 
 // Rescans only when the default output changed, or the battery reading is old
-fn sample_outputs() {
+fn sample_outputs() -> bool {
     let now = default_output().unwrap_or_default();
     let changed = CURRENT.with_borrow(|c| *c != now);
     let old = SCANNED.get().is_none_or(|at| at.elapsed() >= BATTERY_EVERY);
@@ -408,6 +423,9 @@ fn sample_outputs() {
     if COUNT.replace(count) != count || changed || old {
         CURRENT.set(now);
         scan_outputs();
+        true
+    } else {
+        false
     }
 }
 
@@ -441,24 +459,36 @@ pub fn connected() -> Option<Connected> {
 // True when the notch needs a redraw
 fn watch_devices() -> bool {
     let Some(all) = devices() else { return false };
-    let mut now = HashSet::new();
     let mut fresh = None;
-    unsafe {
-        let Ok(list) = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
-            return false;
-        };
-        for i in 0..list.GetCount().unwrap_or(0) {
-            let Ok(device) = list.Item(i) else { continue };
-            let Some(id) = id_of(&device) else { continue };
-            // nothing counts as new on the first look
-            if KNOWN.with_borrow(|k| k.as_ref().is_some_and(|k| !k.contains(&id))) {
-                fresh = describe(&device);
-            }
-            now.insert(id);
+    let ok = KNOWN_BUF.with_borrow_mut(|now| {
+        now.clear();
+        unsafe {
+            let Ok(list) = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+                return false;
+            };
+            KNOWN.with_borrow(|known| {
+                for i in 0..list.GetCount().unwrap_or(0) {
+                    let Ok(device) = list.Item(i) else { continue };
+                    let Some(id) = id_of(&device) else { continue };
+                    // nothing counts as new on the first look
+                    if known.as_ref().is_some_and(|k| !k.contains(&id)) {
+                        fresh = describe(&device);
+                    }
+                    now.insert(id);
+                }
+            });
         }
+        true
+    });
+    if !ok {
+        return false;
     }
-    KNOWN.set(Some(now));
+    KNOWN.with_borrow_mut(|known| {
+        let prev = known.get_or_insert_with(HashSet::new);
+        KNOWN_BUF.with_borrow_mut(|now| std::mem::swap(prev, now));
+    });
 
+    let mut dirty = false;
     if let Some((output, container)) = fresh {
         eyes::wink();
         CONNECTED.set(Some(Connected {
@@ -469,10 +499,11 @@ fn watch_devices() -> bool {
             container,
             since: Instant::now(),
         }));
+        dirty = true;
     }
 
     let Some(mut device) = CONNECTED.take() else {
-        return false;
+        return dirty;
     };
     if device.since.elapsed() >= SHOW {
         return true; // time's up, redraw without it
@@ -486,10 +517,11 @@ fn watch_devices() -> bool {
         if device.battery.is_some() {
             device.filled_at = Some(Instant::now());
             device.since = Instant::now();
+            dirty = true;
         }
     }
     CONNECTED.set(Some(device));
-    true
+    dirty
 }
 
 // ---------- brightness ----------
@@ -641,16 +673,17 @@ fn set_brightness(level: f32) {
     }
 }
 
-// Runs when the tab opens and on the 1s tick
-pub fn sample(hwnd: HWND) {
-    AUDIO.set(read_audio());
-    sample_outputs();
-    NIGHT.set(toggles::night_light());
-    DND.set(toggles::dnd());
+// Runs when the tab opens and on the 1s tick; returns true if anything displayed changed
+pub fn sample(hwnd: HWND) -> bool {
+    let audio_changed = AUDIO.replace(read_audio()) != AUDIO.get();
+    let outputs_changed = sample_outputs();
+    let night_changed = NIGHT.replace(toggles::night_light()) != NIGHT.get();
+    let dnd_changed = DND.replace(toggles::dnd()) != DND.get();
     let worker = worker(hwnd);
     if DRAGGING.get().is_none() {
         let _ = worker.send(Job::Read(screen_point()));
     }
+    audio_changed || outputs_changed || night_changed || dnd_changed
 }
 
 // ---------- layout ----------
@@ -679,11 +712,18 @@ fn tile_rect(i: usize, width: f32) -> [f32; 4] {
 
 // the other outputs, as round buttons at the right end of the row
 fn other_outputs(width: f32) -> Vec<([f32; 4], Output)> {
-    let current = CURRENT.with_borrow(String::clone);
-    let rest: Vec<Output> =
-        OUTPUTS.with_borrow(|all| all.iter().filter(|o| o.id != current).cloned().collect());
-    let first = FIRST.get().min(rest.len().saturating_sub(OTHERS));
-    let shown: Vec<Output> = rest.into_iter().skip(first).take(OTHERS).collect();
+    let shown: Vec<Output> = CURRENT.with_borrow(|current| {
+        OUTPUTS.with_borrow(|all| {
+            let total = all.iter().filter(|o| o.id != *current).count();
+            let first = FIRST.get().min(total.saturating_sub(OTHERS));
+            all.iter()
+                .filter(|o| o.id != *current)
+                .skip(first)
+                .take(OTHERS)
+                .cloned()
+                .collect()
+        })
+    });
     let [x, y, w, _] = output_rect(width);
     let start = x + w + GAP - (OUT_H + GAP) * shown.len() as f32;
     shown
@@ -817,18 +857,29 @@ fn liquid(
 ) {
     const RADIUS: f32 = 22.0;
     const STEPS: usize = 56;
-    // how far the rounded corner pushes in at this point across the jar
-    let inset = |across: f32| {
-        let d = across.min(w - across).min(RADIUS);
-        RADIUS - (RADIUS * RADIUS - (RADIUS - d).powi(2)).max(0.0).sqrt()
-    };
+    static PROFILE: OnceLock<[(f32, f32); STEPS + 1]> = OnceLock::new();
+    let profile = PROFILE.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let across = JAR_W * i as f32 / STEPS as f32;
+            let d = across.min(JAR_W - across).min(RADIUS);
+            let inset = RADIUS - (RADIUS * RADIUS - (RADIUS - d).powi(2)).max(0.0).sqrt();
+            (across, inset)
+        })
+    });
     let time = fx::seconds();
     let point = |i: usize, top: bool| {
-        let across = w * i as f32 / STEPS as f32;
-        let low = y + h - inset(across);
+        let (across, inset) = if (w - JAR_W).abs() < 0.01 {
+            profile[i]
+        } else {
+            let across = w * i as f32 / STEPS as f32;
+            let d = across.min(w - across).min(RADIUS);
+            let inset = RADIUS - (RADIUS * RADIUS - (RADIUS - d).powi(2)).max(0.0).sqrt();
+            (across, inset)
+        };
+        let low = y + h - inset;
         let py = if top {
             let ripple = (across * 0.09 + time * 3.0).sin() * wave;
-            (surface + ripple).max(y + inset(across)).min(low)
+            (surface + ripple).max(y + inset).min(low)
         } else {
             low
         };
@@ -867,22 +918,28 @@ pub fn draw(
         brush.SetColor(&rgba(color, alpha));
         target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
     };
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
-        brush.SetColor(&rgba(color, alpha));
-        let area = D2D_RECT_F {
-            left: x,
-            top: y,
-            right: x + w,
-            bottom: y + h,
-        };
-        target.DrawText(
-            &utf16(s),
-            format,
-            &area,
-            brush,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| {
+        UTF16_BUF.with_borrow_mut(|buf| {
+            buf.clear();
+            buf.extend(s.encode_utf16());
+            unsafe {
+                brush.SetColor(&rgba(color, alpha));
+                let area = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w,
+                    bottom: y + h,
+                };
+                target.DrawText(
+                    buf,
+                    format,
+                    &area,
+                    brush,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                    DWRITE_MEASURING_MODE_NATURAL,
+                );
+            }
+        });
     };
 
     // volume and brightness

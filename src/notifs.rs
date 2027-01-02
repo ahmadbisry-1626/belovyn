@@ -299,7 +299,7 @@ fn scan(
     let loud = fresh.iter().rev().find(|i| !muted.contains(&i.app_id));
     if let Some(newest) = loud.filter(|_| !silent) {
         // Do not disturb: keep the unread dot, skip the popup on the island
-        if crate::toggles::dnd() != Some(true) {
+        if !crate::controls::dnd_on() {
             state.alert = Some((newest.clone(), Instant::now()));
         }
         state.unread = true;

@@ -363,15 +363,15 @@ fn draw_device(
     alpha: f32,
 ) {
     let (cx, cy) = (30.0, height() / 2.0);
-    let icon = if device.headphones {
-        "\u{E7F6}"
+    let icon: &[u16] = if device.headphones {
+        &[0xE7F6]
     } else {
-        "\u{E7F5}"
+        &[0xE7F5]
     };
     unsafe {
         brush.SetColor(&rgba(0xFFF6FA, alpha));
         target.DrawText(
-            &utf16(icon),
+            icon,
             &fonts.icon_centered,
             &rounded(cx - 14.0, cy - 14.0, 28.0, 28.0, 14.0).rect,
             brush,

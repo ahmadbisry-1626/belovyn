@@ -703,13 +703,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let tools_changed = app.tab == 0 && tools::tick();
             let expanded = app.open.value > 0.1 || app.open.to > 0.0;
             let stats_changed = header::sample(hwnd, app.tab, expanded);
-            if app.tab == 8 && expanded {
-                controls::sample(hwnd);
-            }
+            let controls_changed = app.tab == 8 && expanded && controls::sample(hwnd);
             // Media redraws every second for the progress bar and volume keys
             if tools_changed
                 || stats_changed
-                || matches!(app.tab, 1 | 8)
+                || controls_changed
+                || app.tab == 1
                 || (app.tab != 2 && notif_page::peeking())
             {
                 app.render(hwnd);

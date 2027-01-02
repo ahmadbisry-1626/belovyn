@@ -577,15 +577,12 @@ pub fn draw(
     unsafe { target.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
 
     ITEMS.with_borrow_mut(|items| {
-        let held = HELD.get().filter(|h| h.moved);
-        let mut order: Vec<usize> = (0..items.len()).collect();
+        let held = HELD.get().filter(|h| h.moved && h.index < items.len());
         // the carried tile is drawn last, so it stays on top
-        if let Some(h) = held
-            && h.index < order.len()
-        {
-            order.remove(h.index);
-            order.push(h.index);
-        }
+        let carried_index = held.map(|h| h.index);
+        let order = (0..items.len())
+            .filter(|&i| Some(i) != carried_index)
+            .chain(carried_index);
         for i in order {
             let item = &mut items[i];
             let carried = held.is_some_and(|h| h.index == i);
