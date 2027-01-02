@@ -359,7 +359,15 @@ fn draw_clock(
         );
     };
     if let Some((line, progress)) = &live.timer {
-        timers::ring(target, brush, (28.0, 22.5), 9.0, *progress, alpha);
+        timers::ring(
+            target,
+            brush,
+            (28.0, 22.5),
+            9.0,
+            *progress,
+            alpha,
+            timers::BLUE,
+        );
         text(line, &fonts.body, timers::BLUE, 44.0, 48.0);
     }
     if let Some(line) = &live.stopwatch {

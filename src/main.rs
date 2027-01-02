@@ -4,6 +4,7 @@ mod banners;
 mod calculator;
 mod calendar;
 mod clipboard;
+mod controls;
 mod dragdrop;
 mod draw;
 mod eyedropper;
@@ -29,6 +30,7 @@ mod sysmon;
 mod system;
 mod timers;
 mod todo;
+mod toggles;
 mod tools;
 mod tray;
 mod ui;
@@ -162,6 +164,9 @@ impl App {
             sysmon::close();
         }
         self.tab = tab;
+        if tab == 8 {
+            controls::sample(hwnd);
+        }
         self.pill.go(ui::slot(tab) as f32);
         notif_page::settle();
         self.fit(hwnd);
@@ -205,6 +210,7 @@ impl App {
             todo::finish();
             sysmon::close();
             gpu::close();
+            self.fit(hwnd);
         }
         self.open.go(to);
         animate(hwnd);
@@ -295,8 +301,9 @@ impl App {
             eprintln!("render failed: {e}");
         }
         // the wave keeps moving while music plays on the Media tab
-        let wave =
-            view.open > 0.0 && view.tab == 1 && media::now().as_ref().is_some_and(|t| t.playing);
+        let wave = view.open > 0.0
+            && matches!(view.tab, 1 | 8)
+            && media::now().as_ref().is_some_and(|t| t.playing);
         fx::keep_alive(hwnd, wave);
     }
 }
@@ -356,6 +363,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 app.set_open(hwnd, 1.0);
             }
             app.set_hover(hwnd, app.tab_at(lp));
+            if wp.0 & 1 != 0 && app.tab == 8 {
+                let y = f32::from((lp.0 >> 16) as i16) / app.canvas.scale();
+                if controls::drag(y) {
+                    app.render(hwnd);
+                }
+            }
             // wp & 1: the left button is held, so this is a drag
             if wp.0 & 1 != 0
                 && app.tab == 1
@@ -373,6 +386,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_LBUTTONDOWN => with_app(|app| {
+            if app.tab == 8 && app.open.value >= 0.9 {
+                let s = app.canvas.scale();
+                let x = f32::from(lp.0 as i16) / s;
+                let y = f32::from((lp.0 >> 16) as i16) / s;
+                if controls::press(x, y) {
+                    app.render(hwnd);
+                }
+            }
             if app.tab == 1
                 && app.open.value >= 0.9
                 && media_page::press(lp, app.canvas.scale(), app.width())
@@ -396,6 +417,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             if unsafe { WindowFromPoint(cursor) } == hwnd {
                 media_page::release(); // dragged off the island: keep that spot
+                controls::release();
                 return;
             }
             system::stop_hover(hwnd);
@@ -445,7 +467,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f32::from(lp.0 as i16) / scale,
                     f32::from((lp.0 >> 16) as i16) / scale,
                 );
-                if media_page::release() {
+                if controls::release() {
+                    app.render(hwnd);
+                    handled = true;
+                } else if media_page::release() {
                     app.render(hwnd);
                     handled = true;
                 } else if app.open.value >= 0.9 && header::pin_hit(x, y, app.width()) {
@@ -483,6 +508,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     handled = true;
                 } else if let Some(tab) = app.tab_at(lp) {
                     app.set_tab(hwnd, tab);
+                    handled = true;
+                } else if app.tab == 8 && app.open.value >= 0.9 {
+                    controls::click(x, y, app.width());
+                    app.fit(hwnd);
+                    app.render(hwnd);
                     handled = true;
                 } else if app.tab == 1 && app.open.value >= 0.9 {
                     media_page::click(lp, app.canvas.scale(), app.width());
@@ -592,10 +622,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 }
             });
         }
-        // song changed, or the next lyric line is due
-        media::WM_MEDIA | notes::WM_NOTES | weather::WM_WEATHER | screen_page::WM_ICONS => {
-            with_app(|app| app.render(hwnd))
-        }
+        media::WM_MEDIA
+        | notes::WM_NOTES
+        | weather::WM_WEATHER
+        | screen_page::WM_ICONS
+        | controls::WM_CONTROLS => with_app(|app| app.render(hwnd)),
         notifs::WM_NOTIF => with_app(|app| {
             app.render(hwnd);
             if app.tab == 2 && app.open.value > 0.0 && notif_page::animating() {
@@ -617,6 +648,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     4 => calendar::scroll(down),
                     6 => screen_page::scroll(down),
                     7 => todo::scroll(down),
+                    8 => controls::scroll(app.width(), down),
                     _ => return,
                 }
                 app.render(hwnd);
@@ -654,16 +686,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             let tools_changed = app.tab == 0 && tools::tick();
             let expanded = app.open.value > 0.1 || app.open.to > 0.0;
             let stats_changed = header::sample(hwnd, app.tab, expanded);
+            if app.tab == 8 && expanded {
+                controls::sample(hwnd);
+            }
             // Media redraws every second for the progress bar and volume keys
             if tools_changed
                 || stats_changed
-                || app.tab == 1
+                || matches!(app.tab, 1 | 8)
                 || (app.tab != 2 && notif_page::peeking())
             {
                 app.render(hwnd);
             }
         }),
         WM_TIMER if wp.0 == FRAME => with_app(|app| app.frame(hwnd)),
+        WM_TIMER if wp.0 == controls::MIC_TIMER => with_app(|app| {
+            if controls::watch() {
+                app.render(hwnd);
+            }
+        }),
         WM_TIMER if wp.0 == eyes::TIMER => with_app(|app| {
             if eyes::tick(hwnd, app.open.value > 0.0) {
                 app.render(hwnd);
@@ -836,6 +876,7 @@ fn main() -> Result<()> {
         banners::apply();
         notifs::start(hwnd);
         screentime::start(hwnd);
+        controls::watch_start(hwnd);
         screen_page::start(hwnd);
         sysmon::sample_quick();
 

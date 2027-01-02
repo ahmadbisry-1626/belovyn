@@ -1,4 +1,4 @@
-use crate::{fx, media, notifs, prefs, system, ui::rgba};
+use crate::{controls, fx, media, notifs, prefs, system, ui::rgba};
 use std::{cell::Cell, f32::consts::PI, time::Instant};
 use windows::Win32::{
     Foundation::{HWND, POINT},
@@ -21,6 +21,7 @@ const WHITE: u32 = 0xfff6fa;
 const MINT: u32 = 0x9df3c4;
 const GLOW: u32 = 0xd8bbff;
 const DARK: u32 = 0x1e1b24;
+const FABRIC: u32 = 0x8f7fb5; // sleep mask
 const SLEEPY: u32 = 0xa6daff;
 
 const SLEEP_AFTER: u32 = 120_000; // ms without mouse or keyboard
@@ -35,6 +36,7 @@ const CHARGED: f32 = 2.5;
 const YAWN: f32 = 2.5;
 const BORED_AFTER: u32 = 20_000; // ms
 const WELCOME: f32 = 2.0;
+const MIC_REACT: f32 = 1.8;
 const ACTS: [Mood; 5] = [
     Mood::LookAround,
     Mood::Whistle,
@@ -69,6 +71,8 @@ enum Mood {
     Peekaboo,
     Dream,
     Welcome,
+    Zipped,   // the mic was just muted
+    Unzipped, // and back on
 }
 
 thread_local! {
@@ -91,6 +95,8 @@ thread_local! {
     static POWER: Cell<Option<(bool, bool)>> = const { Cell::new(None) }; // plugged, low
     static SLEPT: Cell<bool> = const { Cell::new(false) };
     static WOKE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static MASKED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static MIC: Cell<(Option<Instant>, bool)> = const { Cell::new((None, false)) };
 }
 
 pub fn wink() {
@@ -115,6 +121,19 @@ pub fn drag(on: bool) {
 pub fn gulp() {
     DRAGGING.set(false);
     GULPED.set(Some(Instant::now()));
+}
+
+pub fn mic(muted: bool) {
+    MIC.set((Some(Instant::now()), muted));
+}
+
+pub fn mask() {
+    MASKED.set(Some(Instant::now()));
+}
+
+// a little longer than the reaction, so calm eyes get redrawn back to normal
+pub fn reacting() -> bool {
+    within(MIC.get().0, MIC_REACT + 1.2) || within(MASKED.get(), MIC_REACT + 1.2)
 }
 
 // a cheap look at the battery every few seconds
@@ -203,6 +222,13 @@ fn mood() -> Mood {
     }
     if within(GULPED.get(), GULP) {
         return Mood::Gulp;
+    }
+    if within(MIC.get().0, MIC_REACT) {
+        return if MIC.get().1 {
+            Mood::Zipped
+        } else {
+            Mood::Unzipped
+        };
     }
     if let Some(age) = alert_age() {
         return if age < SURPRISE {
@@ -333,6 +359,7 @@ pub fn tick(hwnd: HWND, open: bool) -> bool {
             | Mood::Peekaboo
             | Mood::Dream
             | Mood::Welcome
+            | Mood::Zipped
     );
     let (ex, ey) = EYE.get().0;
     let (gx, gy) = if mood == Mood::Tired {
@@ -341,7 +368,8 @@ pub fn tick(hwnd: HWND, open: bool) -> bool {
         (x, y)
     };
     let chasing = prefs::read(|p| p.eyes) == 0 && (gx - ex).hypot(gy - ey) > 0.01;
-    changed || blinking || chasing || alive || lively
+    let masking = within(MASKED.get(), MIC_REACT);
+    changed || blinking || chasing || alive || lively || masking
 }
 
 fn lid(goal: f32) -> f32 {
@@ -406,7 +434,9 @@ pub fn draw(
             | Mood::Hungry
             | Mood::Gulp
             | Mood::Charged
-            | Mood::Tired),
+            | Mood::Tired
+            | Mood::Zipped
+            | Mood::Unzipped),
         ) => mood,
         _ => Mood::Awake,
     };
@@ -423,6 +453,7 @@ pub fn draw(
         Mood::Waiting => ((fx::seconds() * 2.0).sin() * 0.5, 0.4),
         Mood::Surprised => (0.0, 0.4),
         Mood::Tired => (0.0, 0.8),
+        Mood::Zipped => (0.0, 0.7),
         _ if mode == 0 => GAZE.get(),
         _ => (0.0, 0.4),
     };
@@ -530,7 +561,10 @@ pub fn draw(
                 1.0,
             );
             stroke((x + side * 3.8, y), (x + side * 7.0, y - 0.2), WHITE, 1.0);
-        } else if matches!(mood, Mood::Surprised | Mood::Hungry | Mood::Welcome) {
+        } else if matches!(
+            mood,
+            Mood::Surprised | Mood::Hungry | Mood::Welcome | Mood::Unzipped
+        ) {
             // big round eyes with a sparkle
             let r = 6.0 * blink;
             if glow {
@@ -541,6 +575,7 @@ pub fn draw(
         } else {
             let (wide, short, color) = match mood {
                 Mood::Focused => (1.1, 0.65, WHITE),
+                Mood::Zipped => (1.05, 0.7, WHITE),
                 Mood::Tired => (1.0, 0.4, AMBER),
                 Mood::Sneeze => (1.0, 1.0 - act / 1.8 * 0.7, WHITE),
                 _ => (1.0, 1.0, WHITE),
@@ -557,6 +592,7 @@ pub fn draw(
 
     let mouth = match mood {
         Mood::Whistle => Some((1.8, 1.8)),
+        Mood::Unzipped => Some((2.8, 2.8)),
         Mood::Sneeze if act < 1.8 => Some((2.5, act * 1.8)),
         Mood::Hungry => Some((3.0, 3.2 + (t * 6.0).sin() * 0.6)),
         Mood::Gulp => Some((3.5, 1.0 + (t * 14.0).sin().abs() * 2.0)),
@@ -572,6 +608,56 @@ pub fn draw(
             WHITE,
             1.0,
         );
+    }
+
+    // a tiny stitched mouth for as long as the mic is muted
+    let stitched = if mood == Mood::Zipped { 1.0 } else { collapsed };
+    if mouth.is_none() && controls::mic_muted() && stitched > 0.0 {
+        // sews itself left to right
+        let done = match MIC.get().0 {
+            Some(at) if mode == 0 => (at.elapsed().as_secs_f32() / 0.45).min(1.0),
+            _ => 1.0,
+        };
+        let (x, y) = (center + look + gaze.0 * 5.0, middle + bob + 11.0);
+        let end = x - 5.0 + 10.0 * done;
+        stroke((x - 5.0, y), (end, y), GLOW, stitched);
+        for tooth in [x - 3.0, x, x + 3.0] {
+            if tooth <= end {
+                stroke((tooth, y - 1.6), (tooth, y + 1.6), GLOW, stitched);
+            }
+        }
+    }
+
+    // do not disturb: a sleep mask drops over the eyes, then rests on the forehead
+    let age = match MASKED.get() {
+        Some(at) if mode == 0 => at.elapsed().as_secs_f32(),
+        _ => MIC_REACT,
+    };
+    let (down, lift, shown) = if controls::dnd_on() {
+        let down = if age < 1.2 {
+            (age / 0.3).min(1.0)
+        } else {
+            (1.0 - (age - 1.2) / 0.4).max(0.0)
+        };
+        (down, 0.0, collapsed.max(down))
+    } else {
+        // slips off upwards
+        let gone = (age / 0.4).min(1.0);
+        (0.0, gone * 6.0, (1.0 - gone) * collapsed)
+    };
+    if shown > 0.0 {
+        let x = center + look + sway + gaze.0 * 5.0;
+        let y = middle + bob + (gaze.1 - 0.4) * 6.0 - 12.0 * (1.0 - down) - lift;
+        let (w, h) = (13.0 + 2.0 * down, 7.0 + 8.0 * down);
+        for side in [-1.0_f32, 1.0] {
+            let cx = x + side * (w / 2.0 - 0.5);
+            let edge = cx + side * w / 2.0;
+            stroke((edge, y), (edge + side * 3.0, y + 2.0), FABRIC, shown); // strap
+            capsule(cx, y, w, h, FABRIC, shown);
+            // sleeping lashes sewn on
+            stroke((cx - 2.5, y), (cx, y + 1.5), DARK, shown);
+            stroke((cx, y + 1.5), (cx + 2.5, y), DARK, shown);
+        }
     }
 
     let shine = ((blink - 1.0) * 6.0).clamp(0.0, 1.0) * collapsed;

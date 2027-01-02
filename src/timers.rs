@@ -294,6 +294,7 @@ pub fn ring(
     radius: f32,
     progress: f32,
     alpha: f32,
+    color: u32,
 ) {
     const STROKE: f32 = 2.6;
     let p = progress.clamp(0.0, 1.0);
@@ -304,13 +305,13 @@ pub fn ring(
     };
     unsafe {
         // faint full track
-        brush.SetColor(&rgba(BLUE, 0.18 * alpha));
+        brush.SetColor(&rgba(color, 0.18 * alpha));
         target.DrawEllipse(&circle, brush, STROKE, None);
 
         if p <= 0.001 {
             return;
         }
-        brush.SetColor(&rgba(BLUE, alpha));
+        brush.SetColor(&rgba(color, alpha));
         if p >= 0.999 {
             target.DrawEllipse(&circle, brush, STROKE, None);
             return;
