@@ -124,26 +124,23 @@ impl Canvas {
             self.target
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
-            // Cozy midnight plum panel base
             let brush = &self.brush;
-            brush.SetColor(&rgba(0x1E1B24, 1.0));
+            let (offset, glass) = crate::prefs::read(|p| (p.top_offset, p.glass));
+            // solid while collapsed, 90% once open
+            let fade = if glass {
+                view.open.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            brush.SetColor(&rgba(0x1E1B24, 1.0 - 0.10 * fade));
             let radius = RADIUS.min(h / 2.0);
-            let body = ui::rounded(0.0, 0.0, w, h, radius);
+            // flush: push the rounded top off screen, so nothing gets painted twice
+            let top = if offset == 0 { -radius } else { 0.0 };
+            let body = ui::rounded(0.0, top, w, h - top, radius);
             self.target.FillRoundedRectangle(&body, brush);
 
-            let offset = crate::prefs::read(|p| p.top_offset);
-            if offset == 0 {
-                let top = D2D_RECT_F {
-                    left: 0.0,
-                    top: 0.0,
-                    right: w,
-                    bottom: radius,
-                };
-                self.target.FillRectangle(&top, brush);
-            }
-
-            // Subtle inner outline (lightweight, no shadow buffer needed)
-            brush.SetColor(&rgba(0xD8BBFF, 0.14));
+            // lilac edge, brighter on glass
+            brush.SetColor(&rgba(0xD8BBFF, 0.14 + 0.10 * fade));
             let top = if offset == 0 { -radius } else { 0.5 };
             let border = ui::rounded(0.5, top, w - 1.0, h - 0.5 - top, radius);
             self.target.DrawRoundedRectangle(&border, brush, 1.0, None);

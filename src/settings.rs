@@ -266,6 +266,12 @@ fn sections(page: usize) -> Vec<Section> {
                     |on| prefs::update(|p| p.animations = on),
                 ),
             ];
+            list.push(toggle(
+                "Glass panel",
+                "See-through island when open",
+                prefs::read(|p| p.glass),
+                |on| prefs::update(|p| p.glass = on),
+            ));
             let screens = system::monitors().len();
             if screens > 1 {
                 let mut options = vec!["Primary".to_string()];

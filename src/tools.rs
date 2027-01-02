@@ -22,7 +22,6 @@ const TILE_H: f32 = 100.0;
 const BAR_Y: f32 = TOP + TILE_H + GAP;
 const BAR_H: f32 = 44.0;
 
-const SURFACE: u32 = 0x2B2635;
 const INK: u32 = 0xFFF6FA;
 
 const APPS: [(&str, &str, u32); 7] = [
@@ -153,7 +152,7 @@ pub fn draw(
             fx::zone([x, y, w, h])
         };
         let hot = zone.amount > 0.0;
-        fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
+        crate::ui::surface(target, brush, zone.rect, 18.0, hot, alpha);
         // hairline edge, like your reference
         let [zx, zy, zw, zh] = zone.rect;
         unsafe {
@@ -202,7 +201,7 @@ pub fn draw(
                 fx::Hot { amount: 0.0, rect }
             };
             let hot = zone.amount > 0.0;
-            fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
+            crate::ui::surface(target, brush, zone.rect, 18.0, hot, alpha);
             let [x, y, w, h] = rect;
             if label.is_empty() {
                 text(glyph, &fonts.icon_centered, INK, rect);

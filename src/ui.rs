@@ -239,6 +239,33 @@ fn clock() -> (String, String) {
     (time, date)
 }
 
+pub fn glass() -> bool {
+    crate::prefs::read(|p| p.glass)
+}
+
+// A card: flat plum when solid, lilac tinted pane when glass
+pub fn surface(
+    target: &ID2D1RenderTarget,
+    brush: &ID2D1SolidColorBrush,
+    [x, y, w, h]: [f32; 4],
+    radius: f32,
+    hot: bool,
+    alpha: f32,
+) {
+    let shape = rounded(x, y, w, h, radius);
+    unsafe {
+        if glass() {
+            brush.SetColor(&rgba(0xD8BBFF, if hot { 0.14 } else { 0.07 } * alpha));
+            target.FillRoundedRectangle(&shape, brush);
+            brush.SetColor(&rgba(0xFFFFFF, 0.08 * alpha));
+            target.DrawRoundedRectangle(&shape, brush, 1.0, None);
+        } else {
+            brush.SetColor(&rgba(0x2B2635, if hot { 1.0 } else { 0.6 } * alpha));
+            target.FillRoundedRectangle(&shape, brush);
+        }
+    }
+}
+
 pub fn panel(
     target: &ID2D1RenderTarget,
     brush: &ID2D1SolidColorBrush,
@@ -276,7 +303,7 @@ pub fn panel(
 
     // Circular gear button pill
     let gx = width - PAD - 26.0;
-    fill(rounded(gx, 9.0, 26.0, 26.0, 13.0), 0x2B2635, 1.0);
+    surface(target, brush, [gx, 9.0, 26.0, 26.0], 13.0, !glass(), alpha);
     crate::fx::zone([gx, 9.0, 26.0, 26.0]).glow(target, brush, 13.0, alpha);
     text(
         "\u{E713}",
@@ -290,7 +317,7 @@ pub fn panel(
     fill(
         rounded(start - 3.0, PILL_TOP, DOCK + 6.0, PILL_H, 16.0),
         0x16131C,
-        0.95,
+        if glass() { 0.55 } else { 0.95 },
     );
 
     let glider = start + SLOT * view.pill;

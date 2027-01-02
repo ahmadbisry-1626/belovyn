@@ -200,12 +200,7 @@ fn draw_clock(
     };
 
     let card = fx::zone(rect);
-    fill(
-        card.rect,
-        16.0,
-        0x2B2635,
-        if card.amount > 0.0 { 1.0 } else { 0.6 },
-    );
+    crate::ui::surface(target, brush, card.rect, 16.0, card.amount > 0.0, alpha);
     let [x, y, w, h] = rect;
     let mid = y + h / 2.0;
 
@@ -326,12 +321,7 @@ fn draw_task(
     };
 
     let card = fx::zone(rect);
-    fill(
-        card.rect,
-        16.0,
-        0x2B2635,
-        if card.amount > 0.0 { 1.0 } else { 0.6 },
-    );
+    crate::ui::surface(target, brush, card.rect, 16.0, card.amount > 0.0, alpha);
     let [x, y, w, h] = rect;
     let mid = y + h / 2.0;
 
@@ -475,7 +465,7 @@ pub fn draw(
 
     let zone = fx::zone(rect);
     let hot = zone.amount > 0.0;
-    fill(zone.rect, 16.0, 0x2B2635, if hot { 1.0 } else { 0.6 });
+    crate::ui::surface(target, brush, zone.rect, 16.0, hot, alpha);
 
     const HIDDEN: windows::core::PCWSTR = w!("Content hidden");
     const EMPTY_TITLE: windows::core::PCWSTR = w!("Copy something and it shows up here");

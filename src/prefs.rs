@@ -21,6 +21,7 @@ pub struct Prefs {
     pub fullscreen_hide: bool,
     pub clipboard_on: bool,
     pub antics: bool,
+    pub glass: bool,
 }
 
 static PREFS: Mutex<Option<Prefs>> = Mutex::new(None);
@@ -54,7 +55,10 @@ fn load() -> Prefs {
         hour12: flag("Hour12", false),
         sunday_first: flag("SundayFirst", false),
         alert_secs: number("AlertSecs", 5),
-        hover_ms: number("HoverMs", 300),
+        hover_ms: match number("HoverMs", 150) {
+            300 => 150,
+            ms => ms,
+        },
         top_offset: number("TopOffset", 0),
         screen: number("Screen", 0),
         eyes: number("Eyes", 0),
@@ -64,6 +68,7 @@ fn load() -> Prefs {
         fullscreen_hide: flag("FullscreenHide", true),
         clipboard_on: flag("ClipboardOn", true),
         antics: flag("Antics", true),
+        glass: flag("Glass", true),
     }
 }
 
@@ -104,6 +109,7 @@ pub fn update(f: impl FnOnce(&mut Prefs)) {
         ("FullscreenHide", u32::from(p.fullscreen_hide)),
         ("ClipboardOn", u32::from(p.clipboard_on)),
         ("Antics", u32::from(p.antics)),
+        ("Glass", u32::from(p.glass)),
     ];
 
     for (name, value) in numbers {
