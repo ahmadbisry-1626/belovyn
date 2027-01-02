@@ -481,6 +481,9 @@ const CPU: usize = 1;
 struct Extra {
     top: [Vec<App>; 2],                          // by RAM, by CPU
     icons: HashMap<String, Option<ID2D1Bitmap>>, // None = loading or no icon
+    private_buf: Vec<u8>,                        // reused NtQuerySystemInformation buffer
+    prev_cpu: HashMap<u32, u64>,                 // previous UserTime + KernelTime (100ns units)
+    prev_cpu_at: Option<Instant>,
     procs_at: Option<Instant>,
     samples: u32, // CPU usage needs two readings
 }
@@ -491,6 +494,83 @@ thread_local! {
     static MODE: Cell<usize> = const { Cell::new(RAM) };
 }
 
+// Reads per-PID (Private Working Set bytes, UserTime + KernelTime in 100ns) via NtQuerySystemInformation.
+#[cfg(target_arch = "x86_64")]
+fn process_snapshot(buf: &mut Vec<u8>) -> Option<HashMap<u32, (u64, u64)>> {
+    const SYSTEM_PROCESS_INFORMATION: u32 = 5;
+    const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004_u32 as i32;
+    const OFF_NEXT: usize = 0x00;
+    const OFF_PRIVATE_WS: usize = 0x08;
+    const OFF_USER_TIME: usize = 0x28;
+    const OFF_KERNEL_TIME: usize = 0x30;
+    const OFF_PID: usize = 0x50;
+    const MIN_ENTRY: usize = 0x58;
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtQuerySystemInformation(
+            class: u32,
+            info: *mut u8,
+            len: u32,
+            return_len: *mut u32,
+        ) -> i32;
+    }
+
+    if buf.len() < 128 * 1024 {
+        buf.resize(128 * 1024, 0);
+    }
+    let mut needed = 0u32;
+    let mut ok = false;
+    for _ in 0..8 {
+        let status = unsafe {
+            NtQuerySystemInformation(
+                SYSTEM_PROCESS_INFORMATION,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                &mut needed,
+            )
+        };
+        if status == 0 {
+            ok = true;
+            break;
+        }
+        if status == STATUS_INFO_LENGTH_MISMATCH {
+            let next = (needed as usize).max(buf.len() * 2) + 16 * 1024;
+            buf.resize(next, 0);
+            continue;
+        }
+        return None;
+    }
+    if !ok {
+        return None;
+    }
+
+    let mut map = HashMap::new();
+    let mut off = 0usize;
+    while off + MIN_ENTRY <= buf.len() {
+        let base = unsafe { buf.as_ptr().add(off) };
+        let next = unsafe { (base.add(OFF_NEXT) as *const u32).read_unaligned() } as usize;
+        let private_ws = unsafe { (base.add(OFF_PRIVATE_WS) as *const i64).read_unaligned() };
+        let user_t = unsafe { (base.add(OFF_USER_TIME) as *const i64).read_unaligned() };
+        let kernel_t = unsafe { (base.add(OFF_KERNEL_TIME) as *const i64).read_unaligned() };
+        let pid = unsafe { (base.add(OFF_PID) as *const usize).read_unaligned() } as u32;
+        if pid != 0 && private_ws >= 0 {
+            let cpu_100ns = (user_t.max(0) as u64).saturating_add(kernel_t.max(0) as u64);
+            map.insert(pid, (private_ws as u64, cpu_100ns));
+        }
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    Some(map)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn process_snapshot(_buf: &mut Vec<u8>) -> Option<HashMap<u32, (u64, u64)>> {
+    None
+}
+
 fn sample_extra(system: &mut System) {
     gpu::sample();
     EXTRA.with_borrow_mut(|slot| {
@@ -498,7 +578,8 @@ fn sample_extra(system: &mut System) {
         if e.samples >= 2 && e.procs_at.is_some_and(|at| at.elapsed() < EVERY_PROCS) {
             return;
         }
-        e.procs_at = Some(Instant::now());
+        let now = Instant::now();
+        e.procs_at = Some(now);
         e.samples = e.samples.saturating_add(1);
         system.refresh_processes_specifics(
             ProcessesToUpdate::All,
@@ -509,19 +590,40 @@ fn sample_extra(system: &mut System) {
                 .with_exe(UpdateKind::OnlyIfNotSet),
         );
         // sysinfo counts 100% per core, Task Manager 100% for the whole CPU
-        let cores = thread::available_parallelism().map_or(1, |n| n.get()) as f32;
+        let cores = thread::available_parallelism().map_or(1, |n| n.get()) as f64;
+        let snapshot = process_snapshot(&mut e.private_buf);
+        let elapsed_secs = e
+            .prev_cpu_at
+            .map(|t| now.duration_since(t).as_secs_f64())
+            .filter(|&s| s > 0.01);
+        let cpu_denom = elapsed_secs.map(|s| s * 100_000.0 * cores);
 
         // group by name, so Chrome shows once
         let mut apps: HashMap<&OsStr, (u64, f32, u32, Option<&std::path::Path>)> = HashMap::new();
         for (pid, p) in system.processes() {
-            if pid.as_u32() == 0 {
+            let id = pid.as_u32();
+            if id == 0 {
                 continue; // the idle process
             }
             let app = apps.entry(p.name()).or_default();
-            app.0 += p.memory();
-            app.1 += p.cpu_usage() / cores;
+            if let Some((private_ws, cpu_100ns)) = snapshot.as_ref().and_then(|s| s.get(&id).copied())
+            {
+                app.0 += private_ws;
+                if let (Some(denom), Some(prev)) = (cpu_denom, e.prev_cpu.get(&id).copied()) {
+                    let delta = cpu_100ns.saturating_sub(prev) as f64;
+                    app.1 += (delta / denom) as f32;
+                }
+            } else {
+                app.0 += p.memory();
+                app.1 += p.cpu_usage() / cores as f32;
+            }
             app.2 += 1;
             app.3 = app.3.or(p.exe());
+        }
+        if let Some(snap) = snapshot {
+            e.prev_cpu.clear();
+            e.prev_cpu.extend(snap.into_iter().map(|(id, (_, cpu))| (id, cpu)));
+            e.prev_cpu_at = Some(now);
         }
         let mut apps: Vec<_> = apps.into_iter().collect();
 
