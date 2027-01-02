@@ -487,28 +487,39 @@ fn draw_clock(
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
+    // six ticks: the tall one is where the clock is now
+    let ticks = |left: f32, lit: usize, tint: u32| {
+        for i in 0..6 {
+            let (tall, color, a) = if i + 1 == lit {
+                (16.0, tint, 1.0)
+            } else if i < lit {
+                (9.0, tint, 0.3 + 0.6 * (i + 1) as f32 / lit as f32)
+            } else {
+                (3.0, 0xFFFFFF, 0.18)
+            };
+            let x = left + 3.8 * i as f32;
+            unsafe {
+                brush.SetColor(&rgba(color, a * alpha));
+                target.FillRoundedRectangle(&rounded(x, 22.5 - tall / 2.0, 2.0, tall, 1.0), brush);
+            }
+        }
+    };
+
     if let Some((line, progress)) = &live.timer {
-        timers::ring(
-            target,
-            brush,
-            (28.0, 22.5),
-            9.0,
-            *progress,
-            alpha,
-            timers::BLUE,
-        );
+        let lit = ((progress * 6.0).ceil() as usize).clamp(1, 6);
+        ticks(18.0, lit, timers::BLUE);
         text(line, &fonts.body, timers::BLUE, 44.0, 48.0);
     }
     if let Some(line) = &live.stopwatch {
         // sits beside the timer, or takes its place when alone
         let shift = if live.timer.is_some() { 84.0 } else { 0.0 };
-        text(
-            "\u{E916}",
-            &fonts.icon_centered,
-            timers::BUTTER,
-            18.0 + shift,
-            20.0,
-        );
+        // one step every 10 seconds, read from the "mm:ss" on show
+        let secs: usize = line
+            .rsplit(':')
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        ticks(18.0 + shift, secs / 10 + 1, timers::BUTTER);
         text(line, &fonts.body, timers::BUTTER, 44.0 + shift, 48.0);
     }
     if live.timer.is_some() && live.stopwatch.is_some() {

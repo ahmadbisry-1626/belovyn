@@ -283,7 +283,6 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
                         OPEN.set(Some(2));
                         notes::open_latest();
                     }
-                    Some(3) => show_timer(),
                     page => OPEN.set(page),
                 }
                 return;
@@ -356,8 +355,7 @@ pub fn tick() -> bool {
             sysmon::sample();
             true
         }
-        // redraw each second only while a countdown is ticking
-        None => timers::strip().is_some_and(|t| t.1),
+        None => strip::stale(),
         _ => false,
     }
 }

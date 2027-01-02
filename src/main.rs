@@ -549,6 +549,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     handled = true;
                 } else if app.tab == 0 && app.open.value >= 0.9 {
                     tools::click(lp, app.canvas.scale(), app.width());
+                    if strip::take_todo() {
+                        app.set_tab(hwnd, 7);
+                    }
                     // the island never takes focus by itself, so ask for the keyboard
                     if tools::typing() {
                         unsafe {
