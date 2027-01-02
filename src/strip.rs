@@ -26,6 +26,7 @@ const DONE_MS: f32 = 900.0;
 thread_local! {
     // the task just ticked off, kept for its little goodbye
     static TICKED: RefCell<Option<(todo::Next, Instant)>> = const { RefCell::new(None) };
+    static TICKED_W: Cell<Option<(bool, f32)>> = const { Cell::new(None) };
     static DRAWN: Cell<i64> = const { Cell::new(0) }; // minute on screen
     static OPEN_TODO: Cell<bool> = const { Cell::new(false) };
 }
@@ -133,7 +134,7 @@ fn pick_for_draw(private: bool) -> Shown {
 
 // 0 = a copy just arrived, 1 = settled
 fn arrival() -> f32 {
-    if !crate::prefs::read(|p| p.animations) {
+    if !crate::prefs::animations() {
         return 1.0;
     }
     clipboard::changed().map_or(1.0, |at| {
@@ -212,8 +213,33 @@ fn draw_clock(
         (1.0, 0x1E1B24)
     };
     fill(button.rect, 15.0, tint, bg);
-    let icon = if face.running { "\u{E769}" } else { "\u{E768}" };
-    text(icon, &fonts.icon_centered, ink, button.rect);
+    const ICON_PAUSE: windows::core::PCWSTR = w!("\u{E769}");
+    const ICON_PLAY: windows::core::PCWSTR = w!("\u{E768}");
+    let icon = unsafe {
+        if face.running {
+            ICON_PAUSE.as_wide()
+        } else {
+            ICON_PLAY.as_wide()
+        }
+    };
+    unsafe {
+        brush.SetColor(&rgba(ink, alpha));
+        let [bx, by, bw, bh] = button.rect;
+        let area = D2D_RECT_F {
+            left: bx,
+            top: by,
+            right: bx + bw,
+            bottom: by + bh,
+        };
+        target.DrawText(
+            icon,
+            &fonts.icon_centered,
+            &area,
+            brush,
+            D2D1_DRAW_TEXT_OPTIONS_NONE,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
     button.glow(target, brush, 15.0, alpha);
 
     // big digits: the hero font scaled down around their left middle
@@ -289,7 +315,7 @@ fn draw_task(
     rect: [f32; 4],
     alpha: f32,
 ) {
-    let private = crate::prefs::read(|p| p.privacy);
+    let private = crate::prefs::privacy();
     let leaving = done > 0.0;
     let tint = if leaving {
         MINT
@@ -302,7 +328,7 @@ fn draw_task(
         brush.SetColor(&rgba(color, a * alpha));
         target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
     };
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
+    let text_w = |s: &[u16], format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
         brush.SetColor(&rgba(color, alpha));
         let area = D2D_RECT_F {
             left: x,
@@ -311,7 +337,7 @@ fn draw_task(
             bottom: y + h,
         };
         target.DrawText(
-            &utf16(s),
+            s,
             format,
             &area,
             brush,
@@ -319,6 +345,11 @@ fn draw_task(
             DWRITE_MEASURING_MODE_NATURAL,
         );
     };
+
+    const ICON_CHECK: windows::core::PCWSTR = w!("\u{E73E}");
+    const HIDDEN: windows::core::PCWSTR = w!("Content hidden");
+    const CAPTION_DONE: windows::core::PCWSTR = w!("done");
+    const CAPTION_NOW: windows::core::PCWSTR = w!("due now");
 
     let card = fx::zone(rect);
     crate::ui::surface(target, brush, card.rect, 16.0, card.amount > 0.0, alpha);
@@ -343,31 +374,43 @@ fn draw_task(
     }
     if leaving || button.amount > 0.0 {
         let ink = if leaving { 0x1E1B24 } else { tint };
-        text("\u{E73E}", &fonts.icon_centered, ink, button.rect);
+        text_w(
+            unsafe { ICON_CHECK.as_wide() },
+            &fonts.icon_centered,
+            ink,
+            button.rect,
+        );
     }
     button.glow(target, brush, bw / 2.0, alpha);
 
     // title, struck through from left to right once ticked
     const TITLE_W: f32 = 250.0;
-    let title: &str = if private {
-        "Content hidden"
+    let title_buf: Vec<u16>;
+    let title_w: &[u16] = if private {
+        unsafe { HIDDEN.as_wide() }
     } else {
-        &task.text
+        title_buf = utf16(&task.text);
+        &title_buf
     };
     let color = if leaving { MUTED } else { INK };
-    text(title, &fonts.label, color, [x + 46.0, y, TITLE_W, h]);
+    text_w(title_w, &fonts.label, color, [x + 46.0, y, TITLE_W, h]);
     if leaving {
-        let mut size = DWRITE_TEXT_METRICS::default();
-        unsafe {
-            if let Ok(layout) =
-                fonts
-                    .dwrite
-                    .CreateTextLayout(&utf16(title), &fonts.label, 1000.0, h)
-            {
-                let _ = layout.GetMetrics(&mut size);
+        let measured = match TICKED_W.get() {
+            Some((was_private, width)) if was_private == private => width,
+            _ => {
+                let mut size = DWRITE_TEXT_METRICS::default();
+                unsafe {
+                    if let Ok(layout) = fonts.dwrite.CreateTextLayout(title_w, &fonts.label, 1000.0, h)
+                    {
+                        let _ = layout.GetMetrics(&mut size);
+                    }
+                }
+                let width = size.width.min(TITLE_W);
+                TICKED_W.set(Some((private, width)));
+                width
             }
-        }
-        let line = size.width.min(TITLE_W) * (done * 2.5).min(1.0);
+        };
+        let line = measured * (done * 2.5).min(1.0);
         fill([x + 46.0, mid, line, 1.5], 0.75, MINT, 1.0);
     }
 
@@ -393,18 +436,58 @@ fn draw_task(
         ruler(fill, [start, end, mid], COUNT, lit, tint, 1.0);
     }
 
-    let caption = match task.left {
-        _ if leaving => "done".to_string(),
-        0 => "due now".to_string(),
-        m @ 1.. => format!("in {m} min"),
-        m => format!("{} min late", -m),
+    let mut due_buf = [0u16; 24];
+    let caption: &[u16] = match task.left {
+        _ if leaving => unsafe { CAPTION_DONE.as_wide() },
+        0 => unsafe { CAPTION_NOW.as_wide() },
+        m @ 1.. => format_due(m, false, &mut due_buf),
+        m => format_due(-m, true, &mut due_buf),
     };
     let color = if leaving || task.left <= 10 {
         tint
     } else {
         MUTED
     };
-    text(&caption, &fonts.mini_label, color, [end + 8.0, y, 96.0, h]);
+    text_w(caption, &fonts.mini_label, color, [end + 8.0, y, 96.0, h]);
+}
+
+fn push_ascii(buf: &mut [u16; 24], len: &mut usize, s: &[u8]) {
+    for &b in s {
+        buf[*len] = b as u16;
+        *len += 1;
+    }
+}
+
+fn push_u64(buf: &mut [u16; 24], len: &mut usize, mut n: u64) {
+    let mut digits = [0u8; 20];
+    let mut d = 0;
+    loop {
+        digits[d] = b'0' + (n % 10) as u8;
+        d += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    while d > 0 {
+        d -= 1;
+        buf[*len] = digits[d] as u16;
+        *len += 1;
+    }
+}
+
+fn format_due(mins: i64, late: bool, buf: &mut [u16; 24]) -> &[u16] {
+    let mut len = 0;
+    let m = mins.max(0) as u64;
+    if late {
+        push_u64(buf, &mut len, m);
+        push_ascii(buf, &mut len, b" min late");
+    } else {
+        push_ascii(buf, &mut len, b"in ");
+        push_u64(buf, &mut len, m);
+        push_ascii(buf, &mut len, b" min");
+    }
+    &buf[..len]
 }
 
 pub fn draw(
@@ -416,7 +499,7 @@ pub fn draw(
 ) {
     DRAWN.set(todo::minutes());
     TICKED.with_borrow_mut(|t| t.take_if(|t| goodbye(t.1) >= 1.0));
-    let private = crate::prefs::read(|p| p.privacy);
+    let private = crate::prefs::privacy();
     let shown = match pick_for_draw(private) {
         Shown::Clocks(faces) => {
             for (face, card) in clock_cards(faces, rect) {
@@ -569,7 +652,8 @@ pub fn click(x: f32, rect: [f32; 4]) -> Option<usize> {
                 OPEN_TODO.set(true);
             } else if done == 0.0 {
                 todo::complete(task.id);
-                if crate::prefs::read(|p| p.animations) {
+                if crate::prefs::animations() {
+                    TICKED_W.set(None);
                     TICKED.set(Some((task, Instant::now())));
                 }
             }

@@ -153,11 +153,13 @@ pub fn draw(
         };
         let hot = zone.amount > 0.0;
         crate::ui::surface(target, brush, zone.rect, 18.0, hot, alpha);
-        // hairline edge, like your reference
-        let [zx, zy, zw, zh] = zone.rect;
-        unsafe {
-            brush.SetColor(&rgba(0xFFFFFF, if hot { 0.16 } else { 0.07 } * alpha));
-            target.DrawRoundedRectangle(&rounded(zx, zy, zw, zh, 18.0), brush, 1.0, None);
+        if !crate::ui::glass() {
+            // hairline edge, like your reference (glass already draws its own border)
+            let [zx, zy, zw, zh] = zone.rect;
+            unsafe {
+                brush.SetColor(&rgba(0xFFFFFF, if hot { 0.16 } else { 0.07 } * alpha));
+                target.DrawRoundedRectangle(&rounded(zx, zy, zw, zh, 18.0), brush, 1.0, None);
+            }
         }
 
         // solid badge that lifts a little on hover

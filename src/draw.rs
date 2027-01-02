@@ -125,7 +125,7 @@ impl Canvas {
                 .SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
 
             let brush = &self.brush;
-            let (offset, glass) = crate::prefs::read(|p| (p.top_offset, p.glass));
+            let (offset, glass) = (crate::prefs::top_offset(), crate::prefs::glass());
             // solid while collapsed, 90% once open
             let fade = if glass {
                 view.open.clamp(0.0, 1.0)

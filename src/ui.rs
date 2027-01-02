@@ -240,7 +240,7 @@ fn clock() -> (String, String) {
 }
 
 pub fn glass() -> bool {
-    crate::prefs::read(|p| p.glass)
+    crate::prefs::glass()
 }
 
 // A card: flat plum when solid, lilac tinted pane when glass

@@ -953,7 +953,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
 
 fn painter(scale: f32) -> Result<Painter> {
     unsafe {
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        thread_local! {
+            static D2D: std::cell::OnceCell<Option<ID2D1Factory>> = const { std::cell::OnceCell::new() };
+        }
+        let factory = D2D
+            .with(|c| {
+                c.get_or_init(|| D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok())
+                    .clone()
+            })
+            .ok_or_else(windows::core::Error::from_win32)?;
         let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
