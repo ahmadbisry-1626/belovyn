@@ -1,6 +1,6 @@
 [package]
 name = "Belovyn"
-version = "0.2.5"
+version = "0.2.6"
 edition = "2024"
 authors = ["ctbaby"]
 description = "A dynamic island for Windows. It sits at the top of your screen as a small notch with a pair of eyes, and opens on hover into tools, music, notifications, files, screen time, calendar and weather."

@@ -22,7 +22,6 @@ const TILE_H: f32 = 100.0;
 const BAR_Y: f32 = TOP + TILE_H + GAP;
 const BAR_H: f32 = 44.0;
 
-const SURFACE: u32 = 0x2B2635;
 const INK: u32 = 0xFFF6FA;
 
 const APPS: [(&str, &str, u32); 7] = [
@@ -153,12 +152,14 @@ pub fn draw(
             fx::zone([x, y, w, h])
         };
         let hot = zone.amount > 0.0;
-        fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
-        // hairline edge, like your reference
-        let [zx, zy, zw, zh] = zone.rect;
-        unsafe {
-            brush.SetColor(&rgba(0xFFFFFF, if hot { 0.16 } else { 0.07 } * alpha));
-            target.DrawRoundedRectangle(&rounded(zx, zy, zw, zh, 18.0), brush, 1.0, None);
+        crate::ui::surface(target, brush, zone.rect, 18.0, hot, alpha);
+        if !crate::ui::glass() {
+            // hairline edge, like your reference (glass already draws its own border)
+            let [zx, zy, zw, zh] = zone.rect;
+            unsafe {
+                brush.SetColor(&rgba(0xFFFFFF, if hot { 0.16 } else { 0.07 } * alpha));
+                target.DrawRoundedRectangle(&rounded(zx, zy, zw, zh, 18.0), brush, 1.0, None);
+            }
         }
 
         // solid badge that lifts a little on hover
@@ -202,7 +203,7 @@ pub fn draw(
                 fx::Hot { amount: 0.0, rect }
             };
             let hot = zone.amount > 0.0;
-            fill(zone.rect, 18.0, SURFACE, if hot { 1.0 } else { 0.6 });
+            crate::ui::surface(target, brush, zone.rect, 18.0, hot, alpha);
             let [x, y, w, h] = rect;
             if label.is_empty() {
                 text(glyph, &fonts.icon_centered, INK, rect);
@@ -283,7 +284,6 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
                         OPEN.set(Some(2));
                         notes::open_latest();
                     }
-                    Some(3) => show_timer(),
                     page => OPEN.set(page),
                 }
                 return;
@@ -356,8 +356,7 @@ pub fn tick() -> bool {
             sysmon::sample();
             true
         }
-        // redraw each second only while a countdown is ticking
-        None => timers::strip().is_some_and(|t| t.1),
+        None => strip::stale(),
         _ => false,
     }
 }

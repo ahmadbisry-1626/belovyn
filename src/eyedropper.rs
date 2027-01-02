@@ -105,7 +105,16 @@ fn capture(left: i32, top: i32, width: i32, height: i32) -> Result<Shot> {
         ReleaseDC(None, screen);
         let _ = SetWindowDisplayAffinity(owner(), WDA_NONE);
 
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        thread_local! {
+            static D2D: std::cell::OnceCell<Option<ID2D1Factory>> = const { std::cell::OnceCell::new() };
+            static DWRITE: std::cell::OnceCell<Option<IDWriteFactory>> = const { std::cell::OnceCell::new() };
+        }
+        let factory = D2D
+            .with(|c| {
+                c.get_or_init(|| D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok())
+                    .clone()
+            })
+            .ok_or_else(windows::core::Error::from_win32)?;
         let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -118,7 +127,12 @@ fn capture(left: i32, top: i32, width: i32, height: i32) -> Result<Shot> {
         let brush = target.CreateSolidColorBrush(&rgba(0xFFFFFF, 1.0), None)?;
 
         let scale = GetDpiForWindow(owner()) as f32 / 96.0;
-        let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        let dwrite = DWRITE
+            .with(|c| {
+                c.get_or_init(|| DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED).ok())
+                    .clone()
+            })
+            .ok_or_else(windows::core::Error::from_win32)?;
         let format = |weight, size: f32| {
             dwrite.CreateTextFormat(
                 w!("Segoe UI"),

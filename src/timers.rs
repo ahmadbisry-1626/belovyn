@@ -286,18 +286,6 @@ pub fn live() -> Option<Live> {
     (timer.is_some() || stopwatch.is_some()).then_some(Live { timer, stopwatch })
 }
 
-pub fn ring(
-    target: &ID2D1RenderTarget,
-    brush: &ID2D1SolidColorBrush,
-    center: (f32, f32),
-    radius: f32,
-    progress: f32,
-    alpha: f32,
-    color: u32,
-) {
-    ring_stroke(target, brush, center, radius, progress, alpha, color, 2.6);
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn ring_stroke(
     target: &ID2D1RenderTarget,
@@ -704,10 +692,7 @@ pub fn draw(
         });
     }
 
-    // redraw exactly when a digit changes; the chain stops once this page is hidden
-    if let Some(ms) = next_tick() {
-        unsafe { SetTimer(Some(window()), REFRESH, ms, None) };
-    }
+    schedule();
 }
 
 pub fn click(x: f32, y: f32, width: f32) {
@@ -754,22 +739,64 @@ pub fn click(x: f32, y: f32, width: f32) {
     book_alarm();
 }
 
-// (time, running, part left) while the countdown is in use
-pub fn strip() -> Option<(String, bool, f32)> {
-    let clock = COUNTDOWN.get();
-    (clock.running() || !clock.elapsed().is_zero()).then(|| {
-        let left = remaining().as_secs_f32() / LENGTH.get().as_secs_f32();
-        (
-            clock_text(countdown_secs()),
-            clock.running(),
-            left.clamp(0.0, 1.0),
-        )
-    })
+// One clock as the Tools strip shows it
+pub struct Face {
+    pub stopwatch: bool,
+    pub time: String,
+    pub running: bool,
+    pub part: f32, // timer: time left. stopwatch: progress through the minute
+    pub caption: String,
 }
 
-pub fn toggle_countdown() {
-    let mut clock = COUNTDOWN.get();
+// [timer, stopwatch], each only while it's in use
+pub fn strip() -> [Option<Face>; 2] {
+    let used = |c: Clock| c.running() || !c.elapsed().is_zero();
+    let countdown = COUNTDOWN.get();
+    let timer = used(countdown).then(|| Face {
+        stopwatch: false,
+        time: clock_text(countdown_secs()),
+        running: countdown.running(),
+        part: (remaining().as_secs_f32() / LENGTH.get().as_secs_f32()).clamp(0.0, 1.0),
+        caption: if countdown.running() {
+            ends_at()
+        } else {
+            "paused".into()
+        },
+    });
+    let watch = STOPWATCH.get();
+    let stopwatch = used(watch).then(|| {
+        let secs = watch.elapsed().as_secs();
+        let laps = LAPS.with_borrow(Vec::len);
+        Face {
+            stopwatch: true,
+            time: clock_text(secs),
+            running: watch.running(),
+            part: (secs % 60) as f32 / 60.0,
+            caption: match (watch.running(), laps) {
+                (false, _) => "paused".into(),
+                (true, 0) => "stopwatch".into(),
+                (true, n) => format!("lap {}", n + 1),
+            },
+        }
+    });
+    [timer, stopwatch]
+}
+
+pub fn toggle(stopwatch: bool) {
+    let slot = if stopwatch { &STOPWATCH } else { &COUNTDOWN };
+    let mut clock = slot.get();
     clock.toggle();
-    COUNTDOWN.set(clock);
+    slot.set(clock);
     book_alarm();
+}
+
+pub fn set_mode(stopwatch: bool) {
+    STOPWATCH_MODE.set(stopwatch);
+}
+
+// Redraw exactly when a visible digit changes; stops once nothing draws it
+pub fn schedule() {
+    if let Some(ms) = next_tick() {
+        unsafe { SetTimer(Some(window()), REFRESH, ms, None) };
+    }
 }

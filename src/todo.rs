@@ -244,12 +244,7 @@ fn parse(input: &str) -> (String, i64) {
 }
 
 // the label on the right and its color
-fn due_label(
-    due: i64,
-    done: bool,
-    (today, minute_now): (i64, i64),
-    hour12: bool,
-) -> (String, u32) {
+fn due_label(due: i64, done: bool, (today, minute_now): (i64, i64), hour12: bool) -> (String, u32) {
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -313,9 +308,37 @@ fn due_label(
     }
 }
 
-fn minutes() -> i64 {
+pub fn minutes() -> i64 {
     let (day, minute) = now();
     day * 1440 + minute
+}
+
+#[derive(Clone)]
+pub struct Next {
+    pub id: u64,
+    pub text: Rc<str>,
+    pub left: i64, // minutes until due, negative = late
+}
+
+// The timed task that wants attention: due within the hour, or up to an hour late
+pub fn next_up() -> Option<Next> {
+    let now = minutes();
+    STATE.with_borrow(|s| {
+        s.tasks
+            .iter()
+            .filter(|t| !t.done && t.due != 0 && t.due % 1440 != ANY_TIME)
+            .map(|t| Next {
+                id: t.id,
+                text: t.text.clone(),
+                left: t.due - now,
+            })
+            .filter(|n| (-60..=60).contains(&n.left))
+            .min_by_key(|n| n.left)
+    })
+}
+
+pub fn complete(id: u64) {
+    STATE.with_borrow_mut(|s| s.toggle(id));
 }
 
 pub fn start(hwnd: HWND) {

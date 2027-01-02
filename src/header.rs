@@ -97,7 +97,7 @@ pub fn draw(
     // stats pill
     let rect @ [x, y, _, h] = stats_rect(width);
     let zone = fx::zone(rect);
-    fill(zone.rect, 14.0, 0x2B2635);
+    crate::ui::surface(target, brush, zone.rect, 14.0, !crate::ui::glass(), alpha);
     zone.glow(target, brush, 14.0, alpha);
     let (cpu, ram, gpu) = STATS.get();
     const LABEL_CPU: windows::core::PCWSTR = windows::core::w!("CPU");
@@ -134,7 +134,11 @@ pub fn draw(
     // pin button
     let rect = pin_rect(width);
     let on = pinned();
-    fill(rect, 13.0, if on { 0xD4BBFF } else { 0x2B2635 });
+    if on {
+        fill(rect, 13.0, 0xD4BBFF);
+    } else {
+        crate::ui::surface(target, brush, rect, 13.0, !crate::ui::glass(), alpha);
+    }
     fx::zone(rect).glow(target, brush, 13.0, alpha);
     let (glyph, color) = if on {
         ("\u{E840}", 0x1E1B24)
