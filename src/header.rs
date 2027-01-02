@@ -15,7 +15,7 @@ use windows::Win32::{
 
 thread_local! {
     static PINNED: Cell<bool> = const { Cell::new(false) };
-    static STATS: Cell<(f32, Option<f32>)> = const { Cell::new((0.0, None)) };
+    static STATS: Cell<(f32, f32, Option<f32>)> = const { Cell::new((0.0, 0.0, None)) };
 }
 
 pub fn pinned() -> bool {
@@ -27,7 +27,7 @@ pub fn toggle_pin() {
 }
 
 fn stats_rect(width: f32) -> [f32; 4] {
-    [width / 2.0 - 190.0, 8.0, 146.0, 28.0]
+    [width / 2.0 - 208.0, 8.0, 182.0, 28.0]
 }
 
 fn pin_rect(width: f32) -> [f32; 4] {
@@ -60,7 +60,8 @@ pub fn sample(hwnd: HWND, tab: usize, expanded: bool) -> bool {
     } else {
         gpu::sample()
     };
-    let next = (sysmon::summary().0.round(), gpu.map(f32::round));
+    let (cpu, ram) = sysmon::summary();
+    let next = (cpu.round(), ram.round(), gpu.map(f32::round));
     STATS.replace(next) != next
 }
 
@@ -75,7 +76,7 @@ pub fn draw(
         brush.SetColor(&rgba(color, alpha));
         target.FillRoundedRectangle(&rounded(x, y, w, h, radius), brush);
     };
-    let text = |s: &str, format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
+    let text_w = |s: &[u16], format: &IDWriteTextFormat, color: u32, [x, y, w, h]: [f32; 4]| unsafe {
         brush.SetColor(&rgba(color, alpha));
         let area = D2D_RECT_F {
             left: x,
@@ -84,7 +85,7 @@ pub fn draw(
             bottom: y + h,
         };
         target.DrawText(
-            &utf16(s),
+            s,
             format,
             &area,
             brush,
@@ -98,16 +99,36 @@ pub fn draw(
     let zone = fx::zone(rect);
     fill(zone.rect, 14.0, 0x2B2635);
     zone.glow(target, brush, 14.0, alpha);
-    let (cpu, gpu) = STATS.get();
-    for (left, label, value) in [(x + 8.0, "CPU", Some(cpu)), (x + 76.0, "GPU", gpu)] {
+    let (cpu, ram, gpu) = STATS.get();
+    const LABEL_CPU: windows::core::PCWSTR = windows::core::w!("CPU");
+    const LABEL_RAM: windows::core::PCWSTR = windows::core::w!("RAM");
+    const LABEL_GPU: windows::core::PCWSTR = windows::core::w!("GPU");
+    const DASH: windows::core::PCWSTR = windows::core::w!("--");
+    let (label_cpu, label_ram, label_gpu, dash) = unsafe {
+        (
+            LABEL_CPU.as_wide(),
+            LABEL_RAM.as_wide(),
+            LABEL_GPU.as_wide(),
+            DASH.as_wide(),
+        )
+    };
+    for (left, label, value) in [
+        (x + 6.0, label_cpu, Some(cpu)),
+        (x + 64.0, label_ram, Some(ram)),
+        (x + 122.0, label_gpu, gpu),
+    ] {
         let color = if value.is_some_and(|v| v > 85.0) {
             0xF08A70
         } else {
             0xFFF6FA
         };
-        let shown = value.map_or("--".into(), |v| format!("{v:.0}%"));
-        text(label, &fonts.mini_label, 0x9A93A8, [left, y, 26.0, h]);
-        text(&shown, &fonts.tile_title, color, [left + 30.0, y, 36.0, h]);
+        let mut buf = [0u16; 6];
+        let shown: &[u16] = match value {
+            Some(v) => format_pct(v, &mut buf),
+            None => dash,
+        };
+        text_w(label, &fonts.mini_label, 0x9A93A8, [left, y, 22.0, h]);
+        text_w(shown, &fonts.tile_title, color, [left + 25.0, y, 32.0, h]);
     }
 
     // pin button
@@ -120,5 +141,24 @@ pub fn draw(
     } else {
         ("\u{E718}", 0xC7BFD6)
     };
-    text(glyph, &fonts.icon_centered, color, rect);
+    text_w(&utf16(glyph), &fonts.icon_centered, color, rect);
+}
+
+fn format_pct(v: f32, buf: &mut [u16; 6]) -> &[u16] {
+    let n = (v.round().clamp(0.0, 999.0)) as u16;
+    let mut len = 0;
+    if n >= 100 {
+        buf[len] = b'0' as u16 + (n / 100);
+        len += 1;
+        buf[len] = b'0' as u16 + ((n / 10) % 10);
+        len += 1;
+    } else if n >= 10 {
+        buf[len] = b'0' as u16 + (n / 10);
+        len += 1;
+    }
+    buf[len] = b'0' as u16 + (n % 10);
+    len += 1;
+    buf[len] = b'%' as u16;
+    len += 1;
+    &buf[..len]
 }

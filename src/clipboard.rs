@@ -8,6 +8,7 @@ use std::{
     fs,
     hash::{DefaultHasher, Hash, Hasher},
     path::PathBuf,
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -63,6 +64,8 @@ thread_local! {
     static THUMBS: RefCell<HashMap<String, Option<Thumb>>> = RefCell::default();
     static FILTER: Cell<usize> = const { Cell::new(0) };
     static ARMED: Cell<Option<std::time::Instant>> = const { Cell::new(None) };
+    static CHANGED: Cell<Option<Instant>> = const { Cell::new(None) };
+    static PREVIEW: RefCell<Option<(usize, String)>> = const { RefCell::new(None) };
 }
 
 #[derive(Clone)]
@@ -101,7 +104,40 @@ fn prune(items: &[String]) {
     }
 }
 
+pub fn first_line(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty());
+    line.unwrap_or_default().chars().take(56).collect()
+}
+
+pub fn changed() -> Option<Instant> {
+    CHANGED.get()
+}
+
+pub fn style(kind: usize) -> (&'static str, u32) {
+    (KINDS[kind].1, KINDS[kind].2)
+}
+
+// (kind, preview) of the newest entry, worked out once per change
+pub fn latest() -> Option<(usize, String)> {
+    PREVIEW.with_borrow_mut(|cache| {
+        if cache.is_none() {
+            *cache = ITEMS.with_borrow(|items| {
+                items.first().map(|item| match kind(item) {
+                    3 => (3, "Screenshot".to_string()),
+                    k => (k, first_line(item)),
+                })
+            });
+        }
+        cache.clone()
+    })
+}
+
+pub fn latest_kind() -> Option<usize> {
+    ITEMS.with_borrow(|items| items.first().map(|item| kind(item)))
+}
+
 fn save(items: &[String]) {
+    PREVIEW.set(None);
     let Some(path) = file() else {
         return;
     };
@@ -454,6 +490,7 @@ pub fn capture() {
         save(items);
     });
 
+    CHANGED.set(Some(Instant::now()));
     OFFSET.set(0);
 }
 

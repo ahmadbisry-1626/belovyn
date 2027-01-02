@@ -177,7 +177,7 @@ fn note_dnd(now: Option<bool>) -> bool {
 
 pub fn watch() -> bool {
     let mic = watch_mic();
-    let dnd = if crate::screenshot::overlay_recently() {
+    let dnd = if crate::screenshot::overlay_recently() || crate::eyedropper::overlay_recently() {
         false // leave QUIET alone, this DND is Windows reacting to our overlay
     } else if system::fullscreen_recently() {
         // Sync quietly while entering/leaving fullscreen so Windows auto-DND doesn't trigger the mask

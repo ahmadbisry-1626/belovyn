@@ -61,6 +61,7 @@ thread_local! {
     static CLOSED: Cell<Option<Instant>> = const { Cell::new(None) };
     static TOAST: Cell<Option<(Instant, usize, i32, i32)>> = const { Cell::new(None) };
     static FONTS: OnceCell<Option<Fonts>> = const { OnceCell::new() };
+    static FACTORY: OnceCell<Option<ID2D1Factory>> = const { OnceCell::new() };
 }
 
 // A 32-bit top-down bitmap with its own DC
@@ -132,12 +133,23 @@ struct Snip {
     back: Frame,
     target: ID2D1DCRenderTarget,
     brush: ID2D1SolidColorBrush,
+    guide_brush: HBRUSH,
+    region: HRGN,
     scale: f32,
     mode: Mode,
     windows: Vec<RECT>, // front to back, for window mode
     cursor: (i32, i32),
     anchor: Option<(i32, i32)>,
     selection: RECT,
+}
+
+impl Drop for Snip {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(self.guide_brush.into());
+            let _ = DeleteObject(self.region.into());
+        }
+    }
 }
 
 impl Snip {
@@ -316,9 +328,9 @@ pub fn run() {
     }
     let screen = crate::system::screen_rect();
     let (w, h) = (screen.right - screen.left, screen.bottom - screen.top);
-    let done = grab(screen.left, screen.top, w, h).and_then(|mut shot| {
+    let done = grab(screen.left, screen.top, w, h).and_then(|shot| {
         if mode == Mode::Full {
-            deliver(&mut shot, rect(0, 0, w, h));
+            deliver_full(shot);
             restore();
             Ok(())
         } else {
@@ -405,7 +417,11 @@ fn overlay(mut bright: Frame, mode: Mode, screen: RECT) -> Result<()> {
     };
 
     unsafe {
-        let factory: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+        let factory = FACTORY.with(|cell| {
+            cell.get_or_init(|| D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None).ok())
+                .clone()
+        });
+        let factory = factory.ok_or_else(windows::core::Error::from_win32)?;
         let target = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
             pixelFormat: D2D1_PIXEL_FORMAT {
                 format: DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -435,12 +451,16 @@ fn overlay(mut bright: Frame, mode: Mode, screen: RECT) -> Result<()> {
 
         let mut at = POINT::default();
         let _ = GetCursorPos(&mut at);
+        let guide_brush = CreateSolidBrush(COLORREF(0x00F8B8D3)); // lavender, BGR
+        let region = CreateRectRgn(0, 0, 0, 0);
         let mut snip = Snip {
             bright,
             dim,
             back,
             target,
             brush,
+            guide_brush,
+            region,
             scale: dpi / 96.0,
             mode,
             windows,
@@ -481,13 +501,16 @@ fn point(lp: LPARAM) -> (i32, i32) {
 fn paint(window: HWND) {
     let mut ps = PAINTSTRUCT::default();
     unsafe {
-        // only the changed parts get recomposed
-        let region = CreateRectRgn(0, 0, 0, 0);
-        GetUpdateRgn(window, region, false);
+        // GetUpdateRgn must run before BeginPaint, which clears the update region
+        SNIP.with_borrow(|slot| {
+            if let Some(s) = slot {
+                GetUpdateRgn(window, s.region, false);
+            }
+        });
         let screen = BeginPaint(window, &mut ps);
         SNIP.with_borrow(|slot| {
             if let Some(s) = slot {
-                SelectClipRgn(s.back.dc, Some(region));
+                SelectClipRgn(s.back.dc, Some(s.region));
                 compose(s);
                 SelectClipRgn(s.back.dc, None);
                 let r = ps.rcPaint;
@@ -505,7 +528,6 @@ fn paint(window: HWND) {
             }
         });
         let _ = EndPaint(window, &ps);
-        let _ = DeleteObject(region.into());
     }
 }
 
@@ -528,11 +550,9 @@ fn compose(s: &Snip) {
             );
         }
         if let Some(lines) = s.guides() {
-            let pen = CreateSolidBrush(COLORREF(0x00F8B8D3)); // lavender, BGR
             for line in lines {
-                FillRect(s.back.dc, &line, pen);
+                FillRect(s.back.dc, &line, s.guide_brush);
             }
-            let _ = DeleteObject(pen.into());
         }
         if let Some(l) = s.loupe() {
             let radius = s.px(28.0);
@@ -584,14 +604,14 @@ fn chrome(s: &Snip) {
             let shape = rounded(d.left, d.top, d.right - d.left, d.bottom - d.top, radius);
             s.target.DrawRoundedRectangle(&shape, &s.brush, width, None);
         };
-        let pill = |r: RECT, label: &str| unsafe {
+        let pill = |r: RECT, label: &[u16]| unsafe {
             let d = area(r);
             let (w, h) = (d.right - d.left, d.bottom - d.top);
             fill(d.left, d.top, w, h, h / 2.0, 0x1E1B24, 0.94);
             outline(r, h / 2.0, 0xFFFFFF, 0.12, 1.0);
             s.brush.SetColor(&rgba(0xFFF6FA, 1.0));
             s.target.DrawText(
-                &utf16(label),
+                label,
                 &fonts.body,
                 &d,
                 &s.brush,
@@ -631,7 +651,7 @@ fn chrome(s: &Snip) {
                 s.selection.right - s.selection.left,
                 s.selection.bottom - s.selection.top
             );
-            pill(r, &size);
+            pill(r, &utf16(&size));
         }
         if let Some(l) = s.loupe() {
             outline(l, 14.0, 0xFFFFFF, 0.85, 2.0);
@@ -647,10 +667,14 @@ fn chrome(s: &Snip) {
             outline(center, 1.0, 0xD8BBFF, 1.0, 1.5);
         }
         if let Some(r) = s.hint() {
-            let label = if s.mode == Mode::Window {
-                "Click a window to capture  ·  Esc to cancel"
-            } else {
-                "Drag to select  ·  Space to move  ·  Esc to cancel"
+            const HINT_WIN: PCWSTR = w!("Click a window to capture  ·  Esc to cancel");
+            const HINT_AREA: PCWSTR = w!("Drag to select  ·  Space to move  ·  Esc to cancel");
+            let label = unsafe {
+                if s.mode == Mode::Window {
+                    HINT_WIN.as_wide()
+                } else {
+                    HINT_AREA.as_wide()
+                }
             };
             pill(r, label);
         }
@@ -744,6 +768,33 @@ unsafe extern "system" fn proc(window: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         _ => return unsafe { DefWindowProcW(window, msg, wp, lp) },
     }
     LRESULT(0)
+}
+
+struct SendFrame(Frame);
+unsafe impl Send for SendFrame {}
+
+// Full-screen capture: sets alpha in place and reuses the frame without copying a second buffer
+fn deliver_full(mut frame: Frame) {
+    let (w, h) = (frame.w, frame.h);
+    for p in frame.pixels() {
+        *p |= 0xFF00_0000;
+    }
+    let mut flags = if copy_to_clipboard(frame.pixels(), w, h).is_ok() {
+        COPIED
+    } else {
+        0
+    };
+    let Some(owner) = OWNER.get() else { return };
+    let owner = owner.0 as isize;
+    let frame = SendFrame(frame);
+    std::thread::spawn(move || {
+        let mut frame = frame;
+        match save_png(frame.0.pixels(), w as u32, h as u32) {
+            Ok(()) => flags |= SAVED,
+            Err(e) => eprintln!("screenshot not saved: {e}"),
+        }
+        post(HWND(owner as *mut c_void), flags, w, h);
+    });
 }
 
 // Crops, copies to the clipboard, saves a PNG in the background, then reports

@@ -1,5 +1,5 @@
 use crate::{
-    calculator, clipboard, eyedropper, fx, notes, pen, screenshot, sysmon, timers,
+    calculator, clipboard, eyedropper, fx, notes, pen, screenshot, strip, sysmon, timers,
     ui::{Fonts, rgba, rounded, utf16},
 };
 use std::{cell::Cell, time::Instant};
@@ -24,10 +24,6 @@ const BAR_H: f32 = 44.0;
 
 const SURFACE: u32 = 0x2B2635;
 const INK: u32 = 0xFFF6FA;
-const MUTED: u32 = 0x9A93A8;
-const ACCENT_SYSTEM: u32 = 0x9DF3C4; // mint
-const ACCENT_RAM: u32 = 0xA6DAFF; // baby blue
-const ACCENT_WARN: u32 = 0xF08A70; // above 85%
 
 const APPS: [(&str, &str, u32); 7] = [
     ("Clipboard", "\u{E77F}", 0xE5A000), // amber
@@ -75,7 +71,7 @@ fn pick_amount() -> f32 {
 }
 
 pub fn animating() -> bool {
-    swap_time() < 1.0
+    swap_time() < 1.0 || strip::animating()
 }
 
 // back button, full screen, window, select area
@@ -220,39 +216,9 @@ pub fn draw(
     }
     unsafe { brush.SetOpacity(1.0) };
 
-    // system bar
+    // live strip
     let (x, y, w, h) = tile_rect(0);
-    let zone = fx::zone([x, y, w, h]);
-    let hot = zone.amount > 0.0;
-    fill(zone.rect, 16.0, SURFACE, if hot { 1.0 } else { 0.6 });
-
-    let (cpu, ram) = sysmon::summary();
-    let half = (w - 28.0) / 2.0;
-    for (i, (name, pct, accent)) in [("CPU", cpu, ACCENT_SYSTEM), ("RAM", ram, ACCENT_RAM)]
-        .into_iter()
-        .enumerate()
-    {
-        let sx = x + half * i as f32;
-        let bar = half - 100.0;
-        let color = if pct > 85.0 { ACCENT_WARN } else { accent };
-        text(name, &fonts.mini_label, MUTED, [sx + 12.0, y, 34.0, h]);
-        fill([sx + 52.0, y + 19.0, bar, 6.0], 3.0, 0xFFFFFF, 0.1);
-        let filled = (bar * (pct / 100.0).clamp(0.0, 1.0)).max(6.0);
-        fill([sx + 52.0, y + 19.0, filled, 6.0], 3.0, color, 1.0);
-        text(
-            &format!("{pct:.0}%"),
-            &fonts.body,
-            INK,
-            [sx + 56.0 + bar, y, 42.0, h],
-        );
-    }
-    let chevron = if hot { INK } else { MUTED };
-    text(
-        "\u{E76C}",
-        &fonts.icon_centered,
-        chevron,
-        [x + w - 28.0, y, 20.0, h],
-    );
+    strip::draw(target, brush, fonts, [x, y, w, h], alpha);
 }
 
 pub fn click(lp: LPARAM, scale: f32, width: f32) {
@@ -310,6 +276,18 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
 
     if let Some(i) = hit {
         match i {
+            0 => {
+                let (left, top, w, h) = tile_rect(0);
+                match strip::click(x, [left, top, w, h]) {
+                    Some(2) => {
+                        OPEN.set(Some(2));
+                        notes::open_latest();
+                    }
+                    Some(3) => show_timer(),
+                    page => OPEN.set(page),
+                }
+                return;
+            }
             5 => return eyedropper::start(),
             6 => return pen::start(),
             7 => return set_picking(true),
@@ -318,9 +296,6 @@ pub fn click(lp: LPARAM, scale: f32, width: f32) {
         OPEN.set(Some(i));
         if i == 2 {
             notes::enter();
-        }
-        if i == 0 {
-            sysmon::sample();
         }
     }
 }
@@ -338,7 +313,7 @@ pub fn key(c: char) -> bool {
 }
 
 pub fn samples_cpu() -> bool {
-    matches!(OPEN.get(), None | Some(0))
+    OPEN.get() == Some(0)
 }
 
 pub fn show_monitor() {
@@ -381,10 +356,8 @@ pub fn tick() -> bool {
             sysmon::sample();
             true
         }
-        None => {
-            sysmon::sample_quick();
-            true
-        }
+        // redraw each second only while a countdown is ticking
+        None => timers::strip().is_some_and(|t| t.1),
         _ => false,
     }
 }

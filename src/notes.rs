@@ -79,6 +79,9 @@ struct State {
     dirty: bool,
     qcaret: usize,
     qanchor: usize,
+    changed: Option<Instant>,
+    last: u64, // the note edited most recently
+    preview: Option<Option<String>>, // cached first line of latest note
 }
 
 thread_local!(static S: RefCell<State> = RefCell::default());
@@ -161,6 +164,7 @@ impl State {
 
     fn sort(&mut self) {
         self.notes.sort_by_key(|n| !n.pinned);
+        self.preview = None;
     }
 
     fn arm_caret(&self) {
@@ -173,6 +177,8 @@ impl State {
 
     fn schedule_save(&mut self) {
         self.dirty = true;
+        (self.changed, self.last) = (Some(Instant::now()), self.cur);
+        self.preview = None;
         if self.owner != 0 {
             unsafe {
                 let _ = SetTimer(Some(HWND(self.owner as *mut _)), SAVE, 450, None);
@@ -288,6 +294,7 @@ impl State {
     fn open(&mut self, id: u64) {
         self.notes
             .retain(|n| n.id == id || !n.text.trim().is_empty());
+        self.preview = None;
         self.cur = id;
         self.caret = self.current_text().len();
         self.anchor = self.caret;
@@ -1058,6 +1065,45 @@ pub fn draw(
                 fill([TX + cx, top + cy + 2.0, 1.5, ch - 4.0], 0.75, ACCENT, 1.0);
             }
             target.PopAxisAlignedClip();
+        }
+    });
+}
+
+pub fn changed() -> Option<Instant> {
+    with(|s| s.changed)
+}
+
+fn fill_preview(s: &mut State) {
+    if s.preview.is_none() {
+        let value = s
+            .notes
+            .iter()
+            .find(|n| n.id == s.last)
+            .or(s.notes.first())
+            .and_then(|n| Some(crate::clipboard::first_line(&n.text)).filter(|t| !t.is_empty()));
+        s.preview = Some(value);
+    }
+}
+
+pub fn latest() -> Option<String> {
+    with(|s| {
+        fill_preview(s);
+        s.preview.as_ref().and_then(|p| p.clone())
+    })
+}
+
+pub fn has_latest() -> bool {
+    with(|s| {
+        fill_preview(s);
+        s.preview.as_ref().is_some_and(Option::is_some)
+    })
+}
+
+pub fn open_latest() {
+    enter();
+    with(|s| {
+        if s.notes.iter().any(|n| n.id == s.last) {
+            s.open(s.last);
         }
     });
 }

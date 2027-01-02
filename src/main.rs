@@ -27,6 +27,7 @@ mod screenshot;
 mod screentime;
 mod settings;
 mod shelf;
+mod strip;
 mod sysmon;
 mod system;
 mod timers;
@@ -691,6 +692,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_CLIPBOARDUPDATE => {
             clipboard::capture();
             eyes::wink();
+            animate(hwnd);
             with_app(|app| app.render(hwnd));
         }
         WM_TIMER if wp.0 == notch::LYRIC => with_app(|app| app.render(hwnd)),
