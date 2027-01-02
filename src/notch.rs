@@ -203,6 +203,7 @@ pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
         animate(hwnd);
     }
     let wanted = match clock {
+        _ if crate::screenshot::toast_left().is_some() => (250.0, HIGH),
         // fixed widths, so the notch doesn't wobble every second
         Some(live) if live.timer.is_some() && live.stopwatch.is_some() => (232.0, LOW),
         Some(_) => (MIN, LOW),
@@ -230,10 +231,15 @@ pub fn prepare(hwnd: HWND, fonts: &Fonts) -> f32 {
     let alert = notifs::state()
         .alert()
         .map(|(_, left)| left.as_millis() as u32 + 20);
-    let next = [lyric, alert, timers::next_tick()]
-        .into_iter()
-        .flatten()
-        .min();
+    let next = [
+        lyric,
+        alert,
+        timers::next_tick(),
+        crate::screenshot::toast_left(),
+    ]
+    .into_iter()
+    .flatten()
+    .min();
     unsafe {
         match next.filter(|_| IsWindowVisible(hwnd).as_bool()) {
             Some(ms) => {
@@ -263,6 +269,39 @@ pub fn draw(
 ) {
     let alpha = (1.0 - open * 3.0).clamp(0.0, 1.0) * mix();
     if alpha == 0.0 {
+        return;
+    }
+    if let Some((ok, title, detail)) = crate::screenshot::toast() {
+        let cy = height() / 2.0;
+        let color = if ok { 0x9DF3C4 } else { 0xF08A70 };
+        let badge = rounded(14.0, cy - 16.0, 32.0, 32.0, 16.0);
+        let glyph = if ok { "\u{E73E}" } else { "\u{E711}" };
+        unsafe {
+            brush.SetColor(&rgba(color, alpha));
+            target.FillRoundedRectangle(&badge, brush);
+            brush.SetColor(&rgba(0x1E1B24, alpha));
+            target.DrawText(
+                &utf16(glyph),
+                &fonts.icon_centered,
+                &badge.rect,
+                brush,
+                D2D1_DRAW_TEXT_OPTIONS_NONE,
+                DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        let w = width - TEXT_X - 53.0;
+        for (s, format, color, y) in [
+            (title, &fonts.label, 0xFFF6FA, cy - 17.0),
+            (detail.as_str(), &fonts.tile_title, 0xC7BFD6, cy + 1.0),
+        ] {
+            if let Some(layout) = line(fonts, s, format, w, 16.0) {
+                unsafe {
+                    brush.SetColor(&rgba(color, alpha));
+                    let origin = Vector2 { X: TEXT_X, Y: y };
+                    target.DrawTextLayout(origin, &layout, brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+                }
+            }
+        }
         return;
     }
     if notifs::state().alert().is_none()

@@ -534,8 +534,14 @@ fn draw(p: &Painter) {
 
     // logo: Belovyn's eyes
     fill([22.0, 20.0, 30.0, 30.0], 10.0, ACCENT, 1.0);
-    fill([30.0, 29.0, 5.0, 11.0], 2.5, BG, 1.0);
-    fill([39.0, 29.0, 5.0, 11.0], 2.5, BG, 1.0);
+    fill([28.8, 28.2, 6.1, 13.1], 3.05, BG, 1.0); // open eye
+    for i in 0..=24 {
+        // wink: a ^ curve made of dots
+        let t = i as f32 / 24.0;
+        let x = 38.8 + 7.2 * t;
+        let y = 36.5 - 11.6 * t * (1.0 - t);
+        fill([x - 1.75, y - 1.75, 3.5, 3.5], 1.75, BG, 1.0);
+    }
     text("Belovyn", &fonts.time, INK, [62.0, 20.0, 110.0, 30.0]);
 
     // sidebar: the pill glides to the current page
