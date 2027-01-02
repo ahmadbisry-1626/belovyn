@@ -384,6 +384,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render(hwnd);
                 }
             }
+            if wp.0 & 1 != 0 && app.tab == 3 {
+                let x = f32::from(lp.0 as i16) / app.canvas.scale();
+                if shelf::drag(x, app.width()) {
+                    animate(hwnd);
+                    app.render(hwnd);
+                }
+            }
         }),
         WM_LBUTTONDOWN => with_app(|app| {
             if app.tab == 8 && app.open.value >= 0.9 {
@@ -408,8 +415,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     app.render(hwnd);
                 }
             }
+            if app.tab == 3 && app.open.value >= 0.9 {
+                let s = app.canvas.scale();
+                let x = f32::from(lp.0 as i16) / s;
+                let y = f32::from((lp.0 >> 16) as i16) / s;
+                shelf::press(x, y, app.width());
+            }
         }),
         WM_MOUSELEAVE => with_app(|app| {
+            shelf::release();
             // a drag and drop can fire a fake leave while the cursor is still on the island
             let mut cursor = POINT::default();
             unsafe {
@@ -467,7 +481,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     f32::from(lp.0 as i16) / scale,
                     f32::from((lp.0 >> 16) as i16) / scale,
                 );
-                if controls::release() {
+                if shelf::release() {
+                    app.render(hwnd);
+                    handled = true;
+                } else if controls::release() {
                     app.render(hwnd);
                     handled = true;
                 } else if media_page::release() {
@@ -699,11 +716,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
         }),
         WM_TIMER if wp.0 == FRAME => with_app(|app| app.frame(hwnd)),
-        WM_TIMER if wp.0 == controls::MIC_TIMER => with_app(|app| {
-            if controls::watch() {
-                app.render(hwnd);
-            }
-        }),
+        WM_TIMER if wp.0 == controls::MIC_TIMER => {
+            system::check_fullscreen(hwnd);
+            with_app(|app| {
+                if controls::watch() {
+                    app.render(hwnd);
+                }
+            });
+        }
         WM_TIMER if wp.0 == eyes::TIMER => with_app(|app| {
             if eyes::tick(hwnd, app.open.value > 0.0) {
                 app.render(hwnd);

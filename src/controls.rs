@@ -5,6 +5,7 @@ use crate::{
 };
 use std::{
     cell::{Cell, RefCell},
+    collections::HashSet,
     sync::{
         OnceLock,
         atomic::{AtomicI32, Ordering},
@@ -165,11 +166,11 @@ fn note_dnd(now: Option<bool>) -> bool {
     before != now
 }
 
-// True when the notch needs a redraw
 pub fn watch() -> bool {
     let mic = watch_mic();
-    let dnd = note_dnd(toggles::dnd());
-    mic || dnd
+    let dnd = !system::fullscreen_recently() && note_dnd(toggles::dnd());
+    let device = watch_devices();
+    mic || dnd || device
 }
 
 // Other apps and headset buttons can mute too, so look once a second
@@ -412,6 +413,83 @@ fn sample_outputs() {
 
 fn current_output() -> Option<Output> {
     CURRENT.with_borrow(|id| OUTPUTS.with_borrow(|all| all.iter().find(|o| o.id == *id).cloned()))
+}
+
+// ---------- newly connected devices ----------
+
+const SHOW: Duration = Duration::from_secs(5);
+
+#[derive(Clone)]
+pub struct Connected {
+    pub name: String,
+    pub headphones: bool,
+    pub battery: Option<u8>,
+    pub filled_at: Option<Instant>, // when the bar starts filling
+    container: GUID,
+    since: Instant,
+}
+
+thread_local! {
+    static KNOWN: RefCell<Option<HashSet<String>>> = const { RefCell::new(None) };
+    static CONNECTED: RefCell<Option<Connected>> = const { RefCell::new(None) };
+}
+
+pub fn connected() -> Option<Connected> {
+    CONNECTED.with_borrow(|c| c.clone().filter(|c| c.since.elapsed() < SHOW))
+}
+
+// True when the notch needs a redraw
+fn watch_devices() -> bool {
+    let Some(all) = devices() else { return false };
+    let mut now = HashSet::new();
+    let mut fresh = None;
+    unsafe {
+        let Ok(list) = all.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE) else {
+            return false;
+        };
+        for i in 0..list.GetCount().unwrap_or(0) {
+            let Ok(device) = list.Item(i) else { continue };
+            let Some(id) = id_of(&device) else { continue };
+            // nothing counts as new on the first look
+            if KNOWN.with_borrow(|k| k.as_ref().is_some_and(|k| !k.contains(&id))) {
+                fresh = describe(&device);
+            }
+            now.insert(id);
+        }
+    }
+    KNOWN.set(Some(now));
+
+    if let Some((output, container)) = fresh {
+        eyes::wink();
+        CONNECTED.set(Some(Connected {
+            name: output.name,
+            headphones: output.headphones,
+            battery: None,
+            filled_at: None,
+            container,
+            since: Instant::now(),
+        }));
+    }
+
+    let Some(mut device) = CONNECTED.take() else {
+        return false;
+    };
+    if device.since.elapsed() >= SHOW {
+        return true; // time's up, redraw without it
+    }
+    // the battery often arrives a moment after the audio does
+    if device.battery.is_none() {
+        device.battery = batteries()
+            .iter()
+            .find(|b| b.0 == device.container)
+            .map(|b| b.1);
+        if device.battery.is_some() {
+            device.filled_at = Some(Instant::now());
+            device.since = Instant::now();
+        }
+    }
+    CONNECTED.set(Some(device));
+    true
 }
 
 // ---------- brightness ----------
@@ -894,7 +972,7 @@ pub fn draw(
     if let Some(level) = battery {
         let color = if level <= 20 { CORAL } else { MINT };
         let part = f32::from(level) / 100.0;
-        timers::ring(target, brush, (cx, cy), 18.0, part, alpha, color);
+        timers::ring_stroke(target, brush, (cx, cy), 18.0, part, alpha, color, 4.0);
     }
     // hovering a round button names it here
     let (name, note) = match (hint, &current) {

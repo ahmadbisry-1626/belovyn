@@ -1,9 +1,11 @@
 // Everything that ties the island to Windows: visibility, blink, hover, screens, autostart
 use crate::prefs;
 use std::cell::Cell;
+use std::time::Instant;
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
+    System::Threading::GetCurrentProcessId,
     System::{Power::*, SystemServices::GUID_CONSOLE_DISPLAY_STATE},
     UI::{Shell::*, WindowsAndMessaging::*},
 };
@@ -26,6 +28,7 @@ thread_local! {
     static WAITING: Cell<bool> = const { Cell::new(false) }; // hover delay running
     static GLANCE: Cell<usize> = const { Cell::new(0) };
     static SCREEN_OFF: Cell<bool> = const { Cell::new(false) };
+    static LEFT_FULL: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
 pub fn screen_off() -> bool {
@@ -132,10 +135,62 @@ pub fn unwatch_fullscreen(hwnd: HWND) {
     unsafe { SHAppBarMessage(ABM_REMOVE, &mut appbar(hwnd)) };
 }
 
-pub fn appbar_event(hwnd: HWND, wp: WPARAM, lp: LPARAM) {
-    if wp.0 as u32 == ABN_FULLSCREENAPP {
-        FULLSCREEN.set(lp.0 != 0);
+fn fullscreen_in_front() -> bool {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_invalid() || window == GetShellWindow() {
+            return false;
+        }
+        // Belovyn's own overlays don't count
+        let mut process = 0;
+        GetWindowThreadProcessId(window, Some(&mut process));
+        if process == GetCurrentProcessId() {
+            return false;
+        }
+        let mut name = [0_u16; 64];
+        let len = GetClassNameW(window, &mut name) as usize;
+        let class = String::from_utf16_lossy(&name[..len]);
+        if matches!(
+            class.as_str(),
+            "Progman" | "WorkerW" | "XamlExplorerHostIslandWindow"
+        ) {
+            return false;
+        }
+        // a maximized window with a title bar isn't fullscreen
+        let style = GetWindowLongW(window, GWL_STYLE) as u32;
+        if IsZoomed(window).as_bool() && style & WS_CAPTION.0 == WS_CAPTION.0 {
+            return false;
+        }
+        let mut area = RECT::default();
+        if GetWindowRect(window, &mut area).is_err() {
+            return false;
+        }
+        let screen = screen_rect();
+        area.left <= screen.left
+            && area.top <= screen.top
+            && area.right >= screen.right
+            && area.bottom >= screen.bottom
+    }
+}
+
+pub fn check_fullscreen(hwnd: HWND) {
+    let full = fullscreen_in_front();
+    if FULLSCREEN.replace(full) != full {
+        if !full {
+            LEFT_FULL.set(Some(Instant::now()));
+        }
         apply(hwnd);
+    }
+}
+
+// Windows may switch DND on by itself around fullscreen apps
+pub fn fullscreen_recently() -> bool {
+    FULLSCREEN.get() || LEFT_FULL.get().is_some_and(|t| t.elapsed().as_secs() < 3)
+}
+
+pub fn appbar_event(hwnd: HWND, wp: WPARAM, _lp: LPARAM) {
+    if wp.0 as u32 == ABN_FULLSCREENAPP {
+        check_fullscreen(hwnd);
     }
 }
 
