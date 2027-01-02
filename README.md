@@ -159,7 +159,7 @@ If popups stay hidden after a force close, start Belovyn and turn the option off
 Requires [Rust](https://rustup.rs) 1.88+ and Visual Studio Build Tools with **Desktop development with C++**.
 
 ```bash
-git clone -b https://github.com/ahmadbisry-1626/belovyn
+git clone https://github.com/ahmadbisry-1626/belovyn
 cd belovyn
 cargo build --release
 ```
@@ -177,3 +177,14 @@ cargo wix
 - Lyrics by [LRCLIB](https://lrclib.net)
 - Location lookup by [ipwho.is](https://ipwho.is)
 - Font: [Baloo 2](https://fonts.google.com/specimen/Baloo+2) (SIL Open Font License)
+
+## Contributing and policies
+
+- [Contributing](CONTRIBUTING.md)
+- [Code of conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md)
+- [Accessibility](ACCESSIBILITY.md)
+
+## License
+
+Belovyn is licensed under the [MIT License](LICENSE).
